@@ -76,6 +76,19 @@ export type User = {
   username: string | null;
   image: string | null;
   onboardingComplete: boolean;
+  bio?: string | null;
+  location?: string | null;
+  website?: string | null;
+  designation?: string | null;
+  socialLinks?: Record<string, string> | null;
+  hobbies?: string[];
+  isPrivate?: boolean;
+  allowMessagesFrom?: "EVERYONE" | "FOLLOWERS" | "NOBODY";
+  notifyLikes?: boolean;
+  notifyComments?: boolean;
+  notifyFollows?: boolean;
+  notifyMessages?: boolean;
+  notifyPosts?: boolean;
 };
 
 export type SearchUser = {

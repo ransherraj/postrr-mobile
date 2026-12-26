@@ -49,15 +49,25 @@ export function ChatScreen({
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [active, setActive] = useState<ConversationSummary | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingMessages, setLoadingMessages] = useState(false);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [groupMode, setGroupMode] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchLoading, setSearchLoading] = useState(false);
   const [searchUsers, setSearchUsers] = useState<SearchUser[]>([]);
+  const [selectedMembers, setSelectedMembers] = useState<SearchUser[]>([]);
+  const [groupTitle, setGroupTitle] = useState("");
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [groupInvites, setGroupInvites] = useState<Array<{ id: string; title: string | null; members: SearchUser[] }>>([]);
+  const [inviteActionId, setInviteActionId] = useState<string | null>(null);
   const listRef = useRef<FlatList<ChatMessage>>(null);
+  const activeConversationId = useRef<string | null>(null);
+  const lastMessageId = useRef<string | undefined>(undefined);
 
   const loadConversations = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
@@ -78,24 +88,111 @@ export function ChatScreen({
     void loadConversations();
   }, [loadConversations]);
 
-  const loadMessages = useCallback(async (convoId: string) => {
+  const loadGroupInvites = useCallback(async () => {
     try {
-      const data = await api<{ items: ChatMessage[] }>(`/api/conversations/${convoId}/messages`, token);
-      setMessages((data.items || []).slice().reverse());
-      api(`/api/conversations/${convoId}/read`, token, { method: "POST" }).catch(() => {});
+      const data = await api<{ items: Array<{ id: string; title: string | null; members: SearchUser[] }> }>("/api/me/group-invites", token);
+      setGroupInvites(data.items || []);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not load messages");
+      setError(e instanceof Error ? e.message : "Could not load group invitations");
     }
   }, [token]);
 
   useEffect(() => {
+    void loadGroupInvites();
+  }, [loadGroupInvites]);
+
+  const loadMessages = useCallback(async (convoId: string, initial = false) => {
+    if (initial) setLoadingMessages(true);
+    try {
+      const data = await api<{ items: ChatMessage[] }>(`/api/conversations/${convoId}/messages`, token);
+      if (activeConversationId.current !== convoId) return;
+      setMessages(data.items || []);
+      const newestId = data.items?.at(-1)?.id;
+      if (initial || newestId !== lastMessageId.current) {
+        lastMessageId.current = newestId;
+        void api(`/api/conversations/${convoId}/read`, token, { method: "POST" })
+          .catch((e: unknown) => console.warn("Could not mark conversation read", e));
+      }
+      setError("");
+    } catch (e) {
+      if (activeConversationId.current === convoId) setError(e instanceof Error ? e.message : "Could not load messages");
+    } finally {
+      if (initial && activeConversationId.current === convoId) setLoadingMessages(false);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    activeConversationId.current = active?.id ?? null;
     if (!active) return;
-    void loadMessages(active.id);
+    lastMessageId.current = undefined;
+    void loadMessages(active.id, true);
     const timer = setInterval(() => {
       void loadMessages(active.id);
     }, 3000);
     return () => clearInterval(timer);
   }, [active, loadMessages]);
+
+  const toggleGroupMember = (person: SearchUser) => {
+    setSelectedMembers((current) =>
+      current.some((member) => member.id === person.id)
+        ? current.filter((member) => member.id !== person.id)
+        : current.length < 39 ? [...current, person] : current,
+    );
+  };
+
+  const createGroup = async () => {
+    if (selectedMembers.length < 2 || creatingGroup) return;
+    setCreatingGroup(true);
+    setError("");
+    try {
+      const created = await api<{ id: string }>("/api/conversations", token, {
+        method: "POST",
+        body: JSON.stringify({
+          type: "GROUP",
+          memberIds: selectedMembers.map((member) => member.id),
+          ...(groupTitle.trim() ? { title: groupTitle.trim() } : {}),
+        }),
+      });
+      setActive({
+        id: created.id,
+        type: "GROUP",
+        title: groupTitle.trim() || "Group chat",
+        members: [{ id: user.id, name: user.name, username: user.username, image: user.image }, ...selectedMembers],
+        lastMessage: null,
+        unread: 0,
+        updatedAt: new Date().toISOString(),
+      });
+      setMessages([]);
+      setSearchOpen(false);
+      setGroupMode(false);
+      setGroupTitle("");
+      setSelectedMembers([]);
+      setSearchQuery("");
+      setSearchUsers([]);
+      await loadGroupInvites();
+      void loadConversations();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not create group");
+    } finally {
+      setCreatingGroup(false);
+    }
+  };
+
+  const respondToInvite = async (id: string, action: "accept" | "decline") => {
+    setInviteActionId(id);
+    setError("");
+    try {
+      await api(`/api/group-invites/${id}`, token, {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      });
+      await Promise.all([loadGroupInvites(), loadConversations()]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not update group invitation");
+    } finally {
+      setInviteActionId(null);
+    }
+  };
 
   const startChatWith = useCallback(async (peer: SearchUser) => {
     setError("");
@@ -105,6 +202,8 @@ export function ChatScreen({
         body: JSON.stringify({ type: "DIRECT", memberIds: [peer.id] }),
       });
       setSearchOpen(false);
+      setGroupMode(false);
+      setSelectedMembers([]);
       setSearchQuery("");
       setSearchUsers([]);
       const convo: ConversationSummary = {
@@ -134,11 +233,14 @@ export function ChatScreen({
     const t = setTimeout(() => {
       if (!searchQuery.trim()) {
         setSearchUsers([]);
+        setSearchLoading(false);
         return;
       }
+      setSearchLoading(true);
       api<{ users: SearchUser[] }>(`/api/search?q=${encodeURIComponent(searchQuery.trim())}`, token)
         .then((d) => setSearchUsers((d.users || []).filter((u) => u.id !== user.id)))
-        .catch(() => {});
+        .catch((e: unknown) => setError(e instanceof Error ? e.message : "Could not search people"))
+        .finally(() => setSearchLoading(false));
     }, 250);
     return () => clearTimeout(t);
   }, [searchOpen, searchQuery, token, user.id]);
@@ -180,13 +282,15 @@ export function ChatScreen({
     return (
       <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : "height"} keyboardVerticalOffset={Platform.OS === "ios" ? 90 : 0}>
         <View style={styles.threadHeader}>
-          <Pressable onPress={() => { setActive(null); setMessages([]); void loadConversations(); }} style={styles.backBtn}>
+          <Pressable onPress={() => { setActive(null); setMessages([]); void loadConversations(); void loadGroupInvites(); }} style={styles.backBtn}>
             <Ionicons name="chevron-back" size={22} color={c.ink} />
           </Pressable>
-          <ChatAvatar user={peer} size={36} />
+          {active.type === "GROUP" ? (
+            <View style={styles.groupAvatar}><Ionicons name="people" size={18} color={c.mint} /></View>
+          ) : <ChatAvatar user={peer} size={36} />}
           <View style={styles.flex}>
             <Text numberOfLines={1} style={styles.threadTitle}>{title}</Text>
-            <Text style={styles.threadSub}>{peer?.username ? `@${peer.username}` : `${active.members.length} members`}</Text>
+            <Text style={styles.threadSub}>{active.type === "GROUP" ? `${active.members.length} members` : peer?.username ? `@${peer.username}` : "Direct message"}</Text>
           </View>
         </View>
         {!!error && <Text style={styles.errorBanner}>{error}</Text>}
@@ -202,13 +306,20 @@ export function ChatScreen({
             return (
               <View style={[styles.bubbleRow, mine && styles.bubbleRowMine]}>
                 <View style={[styles.bubble, mine ? styles.bubbleMine : styles.bubbleOther]}>
+                  {!mine && active.type === "GROUP" && (
+                    <Text style={styles.senderName}>{item.sender?.name || item.sender?.username || "Group member"}</Text>
+                  )}
                   <Text style={[styles.bubbleText, mine && styles.bubbleTextMine, encrypted && { fontStyle: "italic", opacity: 0.75 }]}>{text}</Text>
                   <Text style={[styles.bubbleTime, mine && { color: "rgba(255,255,255,0.75)" }]}>{relative(item.createdAt)}</Text>
                 </View>
               </View>
             );
           }}
-          ListEmptyComponent={<Text style={styles.emptyText}>Say hi to start the conversation 👋</Text>}
+          ListEmptyComponent={
+            loadingMessages
+              ? <ActivityIndicator color={c.orange} style={{ marginTop: 32 }} />
+              : <Text style={styles.emptyText}>Say hi to start the conversation 👋</Text>
+          }
         />
         <View style={styles.composerBar}>
           <TextInput
@@ -233,15 +344,86 @@ export function ChatScreen({
       <View style={styles.listHeader}>
         <View>
           <Text style={styles.eyebrow}>MESSAGES</Text>
-          <Text style={styles.screenTitle}>Your chats</Text>
+          <Text style={styles.screenTitle}>Inbox</Text>
         </View>
-        <Pressable onPress={() => setSearchOpen((v) => !v)} style={styles.newChatBtn}>
-          <Ionicons name={searchOpen ? "close" : "create-outline"} size={18} color="#fff" />
-        </Pressable>
+        <View style={styles.headerActions}>
+          <Pressable
+            accessibilityLabel="Start a group chat"
+            onPress={() => {
+              setSearchOpen(true);
+              setGroupMode(true);
+              setSelectedMembers([]);
+              setError("");
+            }}
+            style={styles.groupBtn}
+          >
+            <Ionicons name="people-outline" size={18} color={c.ink} />
+          </Pressable>
+          <Pressable
+            accessibilityLabel="Start a direct chat"
+            onPress={() => {
+              if (searchOpen && !groupMode) setSearchOpen(false);
+              else {
+                setSearchOpen(true);
+                setGroupMode(false);
+                setSelectedMembers([]);
+              }
+            }}
+            style={styles.newChatBtn}
+          >
+            <Ionicons name={searchOpen && !groupMode ? "close" : "create-outline"} size={18} color="#fff" />
+          </Pressable>
+        </View>
       </View>
+
+      {groupInvites.length > 0 && (
+        <View style={styles.invitesWrap}>
+          <Text style={styles.sectionLabel}>GROUP INVITATIONS</Text>
+          {groupInvites.map((invite) => {
+            const inviter = invite.members.find((member) => member.id !== user.id);
+            return (
+              <View key={invite.id} style={styles.inviteCard}>
+                <View style={styles.groupAvatarSmall}><Ionicons name="people" size={16} color={c.mint} /></View>
+                <View style={styles.flex}>
+                  <Text style={styles.rowTitle}>{invite.title || "Group chat"}</Text>
+                  <Text style={styles.rowSub}>Invited by {inviter?.name || `@${inviter?.username || "a member"}`}</Text>
+                </View>
+                <Pressable
+                  onPress={() => void respondToInvite(invite.id, "decline")}
+                  disabled={inviteActionId === invite.id}
+                  style={styles.declineBtn}
+                >
+                  <Text style={styles.declineText}>Skip</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => void respondToInvite(invite.id, "accept")}
+                  disabled={inviteActionId === invite.id}
+                  style={styles.acceptBtn}
+                >
+                  {inviteActionId === invite.id ? <ActivityIndicator color="#fff" size="small" /> : <Text style={styles.acceptText}>Join</Text>}
+                </Pressable>
+              </View>
+            );
+          })}
+        </View>
+      )}
 
       {searchOpen && (
         <View style={styles.searchWrap}>
+          <Text style={styles.sectionLabel}>{groupMode ? "NEW GROUP" : "NEW MESSAGE"}</Text>
+          {groupMode && (
+            <>
+              <TextInput
+                value={groupTitle}
+                onChangeText={setGroupTitle}
+                placeholder="Group name (optional)"
+                placeholderTextColor="#737b8a"
+                style={styles.groupTitleInput}
+                maxLength={80}
+              />
+              <Text style={styles.selectionHint}>{selectedMembers.length} selected · choose at least 2 people</Text>
+            </>
+          )}
           <View style={styles.searchBox}>
             <Ionicons name="search-outline" size={17} color={c.muted} />
             <TextInput
@@ -253,16 +435,33 @@ export function ChatScreen({
               autoFocus
             />
           </View>
-          {searchUsers.map((person) => (
-            <Pressable key={person.id} onPress={() => void startChatWith(person)} style={styles.userRow}>
+          {searchLoading && <ActivityIndicator color={c.orange} style={{ marginVertical: 10 }} />}
+          {searchUsers.map((person) => {
+            const selected = selectedMembers.some((member) => member.id === person.id);
+            return <Pressable
+              key={person.id}
+              onPress={() => groupMode ? toggleGroupMember(person) : void startChatWith(person)}
+              style={styles.userRow}
+            >
               <ChatAvatar user={person} size={38} />
               <View style={styles.flex}>
                 <Text style={styles.rowTitle}>{person.name || person.username}</Text>
                 <Text style={styles.rowSub}>@{person.username}</Text>
               </View>
-              <Ionicons name="chatbubble-outline" size={17} color={c.orange} />
+              {groupMode
+                ? <Ionicons name={selected ? "checkmark-circle" : "ellipse-outline"} size={20} color={selected ? c.mint : c.muted} />
+                : <Ionicons name="chatbubble-outline" size={17} color={c.orange} />}
+            </Pressable>;
+          })}
+          {groupMode && (
+            <Pressable
+              onPress={() => void createGroup()}
+              disabled={selectedMembers.length < 2 || creatingGroup}
+              style={[styles.createGroupBtn, (selectedMembers.length < 2 || creatingGroup) && styles.disabled]}
+            >
+              {creatingGroup ? <ActivityIndicator color="#fff" size="small" /> : <Text style={styles.createGroupText}>Create group</Text>}
             </Pressable>
-          ))}
+          )}
         </View>
       )}
 
@@ -278,7 +477,9 @@ export function ChatScreen({
           const title = item.type === "GROUP" ? item.title || "Group chat" : peer?.name || peer?.username || "Chat";
           return (
             <Pressable onPress={() => setActive(item)} style={styles.convoRow}>
-              <ChatAvatar user={peer} size={46} />
+              {item.type === "GROUP" ? (
+                <View style={styles.groupAvatar}><Ionicons name="people" size={19} color={c.mint} /></View>
+              ) : <ChatAvatar user={peer} size={46} />}
               <View style={styles.flex}>
                 <View style={styles.convoTop}>
                   <Text numberOfLines={1} style={styles.rowTitle}>{title}</Text>
@@ -321,8 +522,24 @@ const styles = StyleSheet.create({
   eyebrow: { color: c.mint, fontSize: 9, letterSpacing: 2.2, fontWeight: "800", marginBottom: 5 },
   screenTitle: { color: c.ink, fontSize: 27, fontWeight: "800", letterSpacing: -0.6 },
   listHeader: { flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between", paddingHorizontal: 19, paddingTop: 22, paddingBottom: 14 },
+  headerActions: { flexDirection: "row", alignItems: "center", gap: 8 },
   newChatBtn: { width: 40, height: 40, borderRadius: 14, backgroundColor: c.orange, alignItems: "center", justifyContent: "center" },
+  groupBtn: { width: 40, height: 40, borderRadius: 14, backgroundColor: c.surface, borderWidth: 1, borderColor: c.line, alignItems: "center", justifyContent: "center" },
   searchWrap: { paddingHorizontal: 19, paddingBottom: 10 },
+  sectionLabel: { color: c.mint, fontSize: 9, letterSpacing: 1.6, fontWeight: "800", marginBottom: 8, marginTop: 2 },
+  groupTitleInput: { minHeight: 43, borderRadius: 12, borderWidth: 1, borderColor: c.line, backgroundColor: c.surface, paddingHorizontal: 13, color: c.ink, fontSize: 13, marginBottom: 7 },
+  selectionHint: { color: c.muted, fontSize: 10, marginBottom: 8 },
+  invitesWrap: { paddingHorizontal: 16, paddingBottom: 5 },
+  inviteCard: { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: c.surface, borderRadius: 15, borderWidth: 1, borderColor: c.line, padding: 10, marginBottom: 7 },
+  groupAvatar: { width: 40, height: 40, borderRadius: 20, backgroundColor: "rgba(71,221,176,.12)", alignItems: "center", justifyContent: "center" },
+  groupAvatarSmall: { width: 34, height: 34, borderRadius: 17, backgroundColor: "rgba(71,221,176,.12)", alignItems: "center", justifyContent: "center" },
+  acceptBtn: { minWidth: 46, height: 32, borderRadius: 10, backgroundColor: c.orange, alignItems: "center", justifyContent: "center", paddingHorizontal: 9 },
+  acceptText: { color: "#fff", fontSize: 10, fontWeight: "700" },
+  declineBtn: { paddingHorizontal: 4, paddingVertical: 7 },
+  declineText: { color: c.muted, fontSize: 10 },
+  createGroupBtn: { minHeight: 42, alignItems: "center", justifyContent: "center", borderRadius: 12, backgroundColor: c.orange, marginTop: 5 },
+  createGroupText: { color: "#fff", fontSize: 12, fontWeight: "700" },
+  disabled: { opacity: 0.5 },
   searchBox: { minHeight: 44, borderRadius: 14, borderWidth: 1, borderColor: c.line, backgroundColor: c.surface, paddingHorizontal: 13, flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 8 },
   searchInput: { color: c.ink, fontSize: 13, flex: 1, paddingVertical: 8 },
   userRow: { flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: c.surface, borderRadius: 13, borderWidth: 1, borderColor: c.line, padding: 10, marginBottom: 6 },
@@ -344,13 +561,14 @@ const styles = StyleSheet.create({
   backBtn: { padding: 4 },
   threadTitle: { color: c.ink, fontSize: 15, fontWeight: "800" },
   threadSub: { color: c.muted, fontSize: 11 },
-  msgList: { padding: 14, gap: 8, flexGrow: 1 },
+  msgList: { padding: 14, gap: 8, flexGrow: 1, justifyContent: "flex-end" },
   bubbleRow: { flexDirection: "row", justifyContent: "flex-start" },
   bubbleRowMine: { justifyContent: "flex-end" },
   bubble: { maxWidth: "80%", borderRadius: 16, paddingHorizontal: 13, paddingVertical: 9 },
   bubbleMine: { backgroundColor: c.orange, borderBottomRightRadius: 4 },
   bubbleOther: { backgroundColor: c.surface2, borderWidth: 1, borderColor: c.line, borderBottomLeftRadius: 4 },
   bubbleText: { color: c.ink, fontSize: 14, lineHeight: 19 },
+  senderName: { color: c.mint, fontSize: 9, fontWeight: "700", marginBottom: 4 },
   bubbleTextMine: { color: "#fff" },
   bubbleTime: { color: c.muted, fontSize: 9, marginTop: 3, alignSelf: "flex-end" },
   composerBar: { flexDirection: "row", alignItems: "flex-end", gap: 8, paddingHorizontal: 12, paddingVertical: 10, borderTopWidth: 1, borderTopColor: c.line, backgroundColor: c.surface },

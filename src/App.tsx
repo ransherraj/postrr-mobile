@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Animated,
   ActivityIndicator,
+  Easing,
   FlatList,
   Image,
-  KeyboardAvoidingView,
   Linking,
   Modal,
+  PermissionsAndroid,
   Platform,
   Pressable,
   RefreshControl,
@@ -23,9 +25,16 @@ import { StatusBar as ExpoStatusBar } from "expo-status-bar";
 import * as SecureStore from "expo-secure-store";
 import * as Google from "expo-auth-session/providers/google";
 import * as WebBrowser from "expo-web-browser";
-import * as Notifications from "expo-notifications";
 import * as Device from "expo-device";
-import Constants from "expo-constants";
+import {
+  getInitialNotification,
+  getMessaging,
+  getToken,
+  onMessage,
+  onNotificationOpenedApp,
+  onTokenRefresh,
+} from "@react-native-firebase/messaging";
+import notifee, { AndroidImportance, EventType } from "@notifee/react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { api, API_URL, formatBytes, Post, PostKind, resolveMediaUrl, SearchUser, User } from "./api";
 import { c } from "./theme";
@@ -34,16 +43,9 @@ import { CommentsModal } from "./components/CommentsModal";
 import { ChatScreen } from "./components/ChatScreen";
 import { CreateScreen } from "./components/CreateScreen";
 import { UserProfileScreen } from "./components/UserProfileScreen";
+import { ProfileEditorScreen } from "./components/ProfileEditorScreen";
 
 WebBrowser.maybeCompleteAuthSession();
-Notifications.setNotificationHandler({
-  handleNotification: async () => ({
-    shouldShowBanner: true,
-    shouldShowList: true,
-    shouldPlaySound: true,
-    shouldSetBadge: true,
-  }),
-});
 const APP_ICON = require("../assets/icon.png");
 
 const tabs = ["For you", "Following", "Popular", "Reels", "Jobs", "Files"] as const;
@@ -92,6 +94,41 @@ function relative(date: string) {
   if (mins < 60) return `${mins}m`;
   if (mins < 1440) return `${Math.floor(mins / 60)}h`;
   return `${Math.floor(mins / 1440)}d`;
+}
+
+function StartupScreen() {
+  const scale = useRef(new Animated.Value(0.88)).current;
+  const opacity = useRef(new Animated.Value(0.55)).current;
+
+  useEffect(() => {
+    const animation = Animated.loop(Animated.sequence([
+      Animated.parallel([
+        Animated.timing(scale, { toValue: 1, duration: 700, easing: Easing.out(Easing.ease), useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 1, duration: 700, easing: Easing.out(Easing.ease), useNativeDriver: true }),
+      ]),
+      Animated.parallel([
+        Animated.timing(scale, { toValue: 0.88, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 0.62, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+      ]),
+    ]));
+    animation.start();
+    return () => animation.stop();
+  }, [opacity, scale]);
+
+  return (
+    <SafeAreaProvider>
+      <SafeAreaView style={[styles.safe, styles.center]}>
+        <StatusBar barStyle="light-content" />
+        <LinearGradient colors={["#1b1014", c.bg, "#0d1720"]} style={StyleSheet.absoluteFill} />
+        <Animated.View style={[styles.startupBrand, { opacity, transform: [{ scale }] }]}>
+          <Image source={APP_ICON} style={styles.startupLogo} />
+          <Text style={styles.startupName}>Postrr<Text style={{ color: c.orange }}>.</Text></Text>
+          <Text style={styles.startupTagline}>Your people. Your point of view.</Text>
+        </Animated.View>
+        <ActivityIndicator color={c.orange} style={styles.startupSpinner} />
+      </SafeAreaView>
+    </SafeAreaProvider>
+  );
 }
 
 function Login({ onToken }: { onToken: (token: string, user: User) => void }) {
@@ -170,57 +207,6 @@ function Login({ onToken }: { onToken: (token: string, user: User) => void }) {
   );
 }
 
-function OnboardingScreen({ token, user, onComplete }: { token: string; user: User; onComplete: (updated: User) => void }) {
-  const [name, setName] = useState(user.name || "");
-  const [username, setUsername] = useState((user.username || "").toLowerCase().replace(/[^a-z0-9_]/g, ""));
-  const [bio, setBio] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-
-  const submit = async () => {
-    const cleanName = name.trim();
-    const cleanUsername = username.trim().toLowerCase().replace(/^@/, "");
-    if (!cleanName) { setError("Enter your display name"); return; }
-    if (!/^[a-z0-9_]{3,24}$/.test(cleanUsername)) { setError("Username must be 3–24 lowercase letters, numbers, or _"); return; }
-    setBusy(true);
-    setError("");
-    try {
-      const result = await api<{ ok: boolean; username: string }>("/api/me/onboarding", token, {
-        method: "POST",
-        body: JSON.stringify({ name: cleanName, username: cleanUsername, ...(bio.trim() ? { bio: bio.trim() } : {}) }),
-      });
-      onComplete({ ...user, name: cleanName, username: result.username || cleanUsername, onboardingComplete: true });
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not finish setup");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <SafeAreaView style={styles.safe}>
-      <StatusBar barStyle="light-content" />
-      <LinearGradient colors={["#1b1014", c.bg, "#0d1720"]} style={StyleSheet.absoluteFill} />
-      <KeyboardAvoidingView style={styles.screenContent} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-        <Text style={styles.eyebrow}>WELCOME TO POSTRR</Text>
-        <Text style={styles.screenTitle}>Finish setting up your profile.</Text>
-        <View style={styles.composer}>
-          <Text style={styles.sectionEyebrow}>DISPLAY NAME</Text>
-          <View style={styles.searchBox}><TextInput value={name} onChangeText={setName} placeholder="Your name" placeholderTextColor="#737b8a" style={styles.searchInput} maxLength={80} /></View>
-          <Text style={styles.sectionEyebrow}>USERNAME</Text>
-          <View style={styles.searchBox}><Text style={{ color: c.muted }}>@</Text><TextInput value={username} onChangeText={(v) => setUsername(v.toLowerCase().replace(/[^a-z0-9_]/g, ""))} autoCapitalize="none" placeholder="your_handle" placeholderTextColor="#737b8a" style={styles.searchInput} maxLength={24} /></View>
-          <Text style={styles.sectionEyebrow}>BIO (OPTIONAL)</Text>
-          <View style={[styles.searchBox, { minHeight: 84, alignItems: "flex-start" }]}><TextInput value={bio} onChangeText={setBio} placeholder="A little about you" placeholderTextColor="#737b8a" style={[styles.searchInput, { textAlignVertical: "top" }]} multiline maxLength={280} /></View>
-          {!!error && <Text style={styles.errorText}>{error}</Text>}
-          <Pressable onPress={() => void submit()} disabled={busy} style={[styles.googleButton, { backgroundColor: c.orange, marginTop: 8 }, busy && { opacity: 0.65 }]}>
-            {busy ? <ActivityIndicator color="white" /> : <Text style={[styles.googleText, { color: "white" }]}>Finish & enter Postrr</Text>}
-          </Pressable>
-        </View>
-      </KeyboardAvoidingView>
-    </SafeAreaView>
-  );
-}
-
 export default function App() {
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
@@ -236,17 +222,65 @@ export default function App() {
   const [profileUsername, setProfileUsername] = useState<string | null>(null);
   const [profileReturnScreen, setProfileReturnScreen] = useState("explore");
   const [pushToken, setPushToken] = useState<string | null>(null);
+  const [pushSetupError, setPushSetupError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchLoading, setSearchLoading] = useState(false);
   const [searchUsers, setSearchUsers] = useState<SearchUser[]>([]);
   const [searchPosts, setSearchPosts] = useState<Post[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [notificationsLoading, setNotificationsLoading] = useState(false);
+  const [notificationRefresh, setNotificationRefresh] = useState(0);
   const [unreadCount, setUnreadCount] = useState(0);
   const [savedPosts, setSavedPosts] = useState<Post[]>([]);
+  const [savedLoading, setSavedLoading] = useState(false);
   const tab = tabParam[selectedTab];
+
+  const registerPushToken = useCallback(async (isCurrent?: () => boolean) => {
+    if (!token || !user?.onboardingComplete || Platform.OS !== "android") return;
+    if (isCurrent && !isCurrent()) return;
+    if (!Device.isDevice) {
+      setPushSetupError("Push notifications require a physical device.");
+      return;
+    }
+    await notifee.createChannel({
+      id: "postrr-alerts",
+      name: "Messages and updates",
+      importance: AndroidImportance.HIGH,
+      vibration: true,
+      sound: "default",
+    });
+    if (isCurrent && !isCurrent()) return;
+    if (Number(Platform.Version) >= 33) {
+      const permission = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+      if (permission !== PermissionsAndroid.RESULTS.GRANTED) {
+        setPushSetupError("Allow Postrr notifications in your phone settings to receive alerts.");
+        return;
+      }
+    }
+    if (isCurrent && !isCurrent()) return;
+    const fcmToken = await getToken(getMessaging());
+    if (isCurrent && !isCurrent()) return;
+    await api("/api/me/push-token", token, {
+      method: "POST",
+      body: JSON.stringify({ token: fcmToken }),
+    });
+    if (isCurrent && !isCurrent()) {
+      await api("/api/me/push-token", token, {
+        method: "DELETE",
+        body: JSON.stringify({ token: fcmToken }),
+      });
+      return;
+    }
+    setPushToken(fcmToken);
+    setPushSetupError(null);
+  }, [token, user?.onboardingComplete]);
+  const openPushDestination = useCallback((type?: string) => {
+    setScreen(type === "MESSAGE" ? "chat" : "alerts");
+  }, []);
 
   useEffect(() => {
     if (!toast) return;
@@ -292,61 +326,95 @@ export default function App() {
   useEffect(() => { void load(); }, [load]);
 
   useEffect(() => {
-    if (!token) return;
+    if (!token || !user?.onboardingComplete || Platform.OS !== "android") return;
     let mounted = true;
-    const responseSubscription = Notifications.addNotificationResponseReceivedListener((response) => {
-      const type = response.notification.request.content.data?.type;
-      setScreen(type === "MESSAGE" ? "chat" : "alerts");
+    const unsubscribeMessage = onMessage(getMessaging(), async (remoteMessage) => {
+      if (!mounted) return;
+      setUnreadCount((count) => count + 1);
+      setNotificationRefresh((version) => version + 1);
+      const title = remoteMessage.notification?.title ?? "Postrr";
+      const body = remoteMessage.notification?.body;
+      if (body) {
+        try {
+          await notifee.displayNotification({
+            title,
+            body,
+            data: remoteMessage.data,
+            android: { channelId: "postrr-alerts", pressAction: { id: "default" } },
+          });
+        } catch (e) {
+          console.error("Could not display foreground notification", e);
+        }
+      }
     });
-
-    const registerForPushNotifications = async () => {
-      if (Platform.OS === "web" || !Device.isDevice) return;
-      if (Platform.OS === "android") {
-        await Notifications.setNotificationChannelAsync("default", {
-          name: "Default",
-          importance: Notifications.AndroidImportance.MAX,
-          vibrationPattern: [0, 250, 250, 250],
-          lightColor: "#FF642E",
-        });
+    const unsubscribeOpened = onNotificationOpenedApp(getMessaging(), (remoteMessage) => {
+      const notificationType = remoteMessage.data?.type;
+      openPushDestination(typeof notificationType === "string" ? notificationType : undefined);
+    });
+    const unsubscribeNotifee = notifee.onForegroundEvent(({ type, detail }) => {
+      if (type === EventType.PRESS) {
+        const notificationType = detail.notification?.data?.type;
+        openPushDestination(typeof notificationType === "string" ? notificationType : undefined);
       }
-      let permission = await Notifications.getPermissionsAsync();
-      if (permission.status !== "granted") permission = await Notifications.requestPermissionsAsync();
+    });
+    const unsubscribeTokenRefresh = onTokenRefresh(getMessaging(), (fcmToken) => {
       if (!mounted) return;
-      if (permission.status !== "granted") {
-        setToast("Enable notifications in your phone settings to receive message alerts");
-        return;
-      }
-      const projectId =
-        Constants.easConfig?.projectId ??
-        Constants.expoConfig?.extra?.eas?.projectId ??
-        process.env.EXPO_PUBLIC_EAS_PROJECT_ID;
-      if (!projectId) throw new Error("Push notifications require an EAS project ID.");
-      const result = await Notifications.getExpoPushTokenAsync({ projectId });
+      void (async () => {
+        try {
+          await api("/api/me/push-token", token, {
+            method: "POST",
+            body: JSON.stringify({ token: fcmToken }),
+          });
+          if (!mounted) {
+            await api("/api/me/push-token", token, {
+              method: "DELETE",
+              body: JSON.stringify({ token: fcmToken }),
+            });
+            return;
+          }
+          setPushToken(fcmToken);
+        } catch (e) {
+          console.error("Could not update refreshed FCM token", e);
+          if (mounted) setPushSetupError(e instanceof Error ? e.message : "Could not update notification token");
+        }
+      })();
+    });
+    void getInitialNotification(getMessaging())
+      .then((remoteMessage) => {
+        const notificationType = remoteMessage?.data?.type;
+        if (typeof notificationType === "string") openPushDestination(notificationType);
+      })
+      .catch((e: unknown) => console.error("Could not read the FCM notification that opened Postrr", e));
+    void notifee.getInitialNotification()
+      .then((localNotification) => {
+        const notificationType = localNotification?.notification.data?.type;
+        if (typeof notificationType === "string") openPushDestination(notificationType);
+      })
+      .catch((e: unknown) => console.error("Could not read the local notification that opened Postrr", e));
+    void registerPushToken(() => mounted).catch((e: unknown) => {
       if (!mounted) return;
-      await api("/api/me/push-token", token, {
-        method: "POST",
-        body: JSON.stringify({ token: result.data }),
-      });
-      setPushToken(result.data);
-    };
-
-    void registerForPushNotifications().catch((e: unknown) => {
       console.warn("Push notification registration failed", e);
+      setPushSetupError(e instanceof Error ? e.message : "Push notification setup failed");
       setToast(e instanceof Error ? e.message : "Push notification setup failed");
     });
     return () => {
       mounted = false;
-      responseSubscription.remove();
+      unsubscribeMessage();
+      unsubscribeOpened();
+      unsubscribeNotifee();
+      unsubscribeTokenRefresh();
     };
-  }, [token]);
+  }, [token, user?.onboardingComplete, openPushDestination, registerPushToken]);
 
   useEffect(() => {
     if (!token || screen !== "alerts") return;
+    setNotificationsLoading(true);
     api<{ items: NotificationItem[]; unread?: number }>("/api/notifications", token)
       .then((data) => { setNotifications(data.items || []); setUnreadCount(0); })
-      .catch((e) => setToast(e instanceof Error ? e.message : "Could not load alerts"));
+      .catch((e) => setToast(e instanceof Error ? e.message : "Could not load alerts"))
+      .finally(() => setNotificationsLoading(false));
     api("/api/notifications", token, { method: "POST" }).catch(() => {});
-  }, [screen, token]);
+  }, [notificationRefresh, screen, token]);
 
   useEffect(() => {
     if (!token) return;
@@ -355,18 +423,22 @@ export default function App() {
 
   useEffect(() => {
     if (!token || screen !== "saved") return;
+    setSavedLoading(true);
     api<{ items: Post[] }>("/api/bookmarks", token)
       .then((data) => setSavedPosts(data.items || []))
-      .catch((e) => setToast(e instanceof Error ? e.message : "Could not load saved posts"));
+      .catch((e) => setToast(e instanceof Error ? e.message : "Could not load saved posts"))
+      .finally(() => setSavedLoading(false));
   }, [screen, token]);
 
   useEffect(() => {
     if (!token || screen !== "explore") return;
     const timer = setTimeout(() => {
-      if (!searchQuery.trim()) { setSearchUsers([]); setSearchPosts([]); return; }
+      if (!searchQuery.trim()) { setSearchUsers([]); setSearchPosts([]); setSearchLoading(false); return; }
+      setSearchLoading(true);
       api<{ users: SearchUser[]; posts: Post[] }>(`/api/search?q=${encodeURIComponent(searchQuery.trim())}`, token)
         .then((data) => { setSearchUsers(data.users || []); setSearchPosts(data.posts || []); })
-        .catch((e) => setToast(e instanceof Error ? e.message : "Search failed"));
+        .catch((e) => setToast(e instanceof Error ? e.message : "Search failed"))
+        .finally(() => setSearchLoading(false));
     }, 280);
     return () => clearTimeout(timer);
   }, [screen, searchQuery, token]);
@@ -475,13 +547,7 @@ export default function App() {
   );
 
   if (!ready) {
-    return (
-      <SafeAreaProvider>
-        <SafeAreaView style={[styles.safe, styles.center]}>
-          <ActivityIndicator color={c.orange} size="large" />
-        </SafeAreaView>
-      </SafeAreaProvider>
-    );
+    return <StartupScreen />;
   }
   if (!token || !user) {
     return (
@@ -493,7 +559,11 @@ export default function App() {
   if (!user.onboardingComplete) {
     return (
       <SafeAreaProvider>
-        <OnboardingScreen token={token} user={user} onComplete={(updated) => setUser(updated)} />
+        <SafeAreaView style={styles.safe}>
+          <StatusBar barStyle="light-content" />
+          <LinearGradient colors={["#1b1014", c.bg, "#0d1720"]} style={StyleSheet.absoluteFill} />
+          <ProfileEditorScreen token={token} user={user} mode="onboarding" onComplete={(updated) => setUser(updated)} />
+        </SafeAreaView>
       </SafeAreaProvider>
     );
   }
@@ -588,15 +658,33 @@ export default function App() {
         ) : screen === "chat" ? (
           <ChatScreen token={token} user={user} initialPeer={chatPeer} onClearInitialPeer={() => setChatPeer(null)} />
         ) : screen === "profile" ? (
-          <View style={styles.screenContent}>
+          <ScrollView contentContainerStyle={styles.screenContent} showsVerticalScrollIndicator={false}>
             <Text style={styles.eyebrow}>YOUR CORNER</Text>
             <View style={styles.profileCard}>
               <Avatar user={{ name: user.name, username: user.username, image: user.image }} size={76} ring />
               <Text style={styles.profileName}>{user.name || "Postrr member"}</Text>
               <Text style={styles.profileHandle}>@{user.username || "member"}</Text>
+              {!!user.designation && <Text style={styles.profileCopy}>{user.designation}</Text>}
+              {!!user.bio && <Text style={styles.profileBio}>{user.bio}</Text>}
+              {!!user.location && <Text style={styles.profileCopy}>{user.location}</Text>}
+              {!!user.hobbies?.length && (
+                <View style={styles.profileHobbies}>
+                  {user.hobbies.map((hobby) => <Text key={hobby} style={styles.profileHobby}>{hobby}</Text>)}
+                </View>
+              )}
+              {Object.entries(user.socialLinks || {}).map(([label, url]) => (
+                <Pressable key={label} onPress={() => void Linking.openURL(url).catch((e) => setToast(e instanceof Error ? e.message : "Could not open profile link"))}>
+                  <Text style={styles.profileLink}>{label} · {url}</Text>
+                </Pressable>
+              ))}
               <View style={styles.profileDivider} />
               <Text style={styles.profileCopy}>Your posts, chats, and saved items live here.</Text>
             </View>
+            <Pressable onPress={() => setScreen("profile-settings")} style={styles.savedLink}>
+              <Ionicons name="create-outline" color={c.orange} size={18} />
+              <Text style={styles.savedLinkText}>Edit profile & settings</Text>
+              <Ionicons name="chevron-forward" color={c.muted} size={16} />
+            </Pressable>
             <Pressable
               onPress={() => {
                 if (!user.username) return;
@@ -624,13 +712,14 @@ export default function App() {
               <Ionicons name="log-out-outline" color="#ff847a" size={19} />
               <Text style={styles.logoutText}>Sign out</Text>
             </Pressable>
-          </View>
+          </ScrollView>
         ) : screen === "explore" ? (
           <ExploreScreen
             query={searchQuery}
             onQuery={setSearchQuery}
             users={searchUsers}
             posts={searchPosts}
+            loading={searchLoading}
             onAction={act}
             onComment={(id) => setCommentPostId(id)}
             onShare={onSharePost}
@@ -643,7 +732,23 @@ export default function App() {
             }}
           />
         ) : screen === "alerts" ? (
-          <AlertsScreen items={notifications} />
+          <AlertsScreen items={notifications} loading={notificationsLoading} />
+        ) : screen === "profile-settings" ? (
+          <ProfileEditorScreen
+            token={token}
+            user={user}
+            mode="settings"
+            pushSetupError={pushSetupError}
+            onRetryPush={() => void registerPushToken().catch((e: unknown) => {
+              setPushSetupError(e instanceof Error ? e.message : "Push notification setup failed");
+            })}
+            onCancel={() => setScreen("profile")}
+            onComplete={(updated) => {
+              setUser(updated);
+              setScreen("profile");
+              setToast("Profile updated");
+            }}
+          />
         ) : screen === "user-profile" && profileUsername ? (
           <UserProfileScreen
             token={token}
@@ -652,7 +757,7 @@ export default function App() {
             onMessage={(person) => { setChatPeer(person); setScreen("chat"); }}
           />
         ) : screen === "saved" ? (
-          <SavedScreen posts={savedPosts} onAction={act} onComment={(id) => setCommentPostId(id)} onShare={onSharePost} />
+          <SavedScreen posts={savedPosts} loading={savedLoading} onAction={act} onComment={(id) => setCommentPostId(id)} onShare={onSharePost} />
         ) : null}
 
         <View style={styles.bottomBar}>
@@ -662,17 +767,21 @@ export default function App() {
               onPress={() => (item.id === "create" ? openCreate("POST") : setScreen(item.id))}
               style={styles.navItem}
             >
-              <View style={[styles.navIconWrap, screen === item.id && styles.navIconActive, item.id === "create" && styles.navCreate]}>
-                <Ionicons name={item.icon} size={item.id === "create" ? 25 : 20} color={item.id === "create" ? "#fff" : screen === item.id ? c.orange : c.muted} />
+              <View style={[styles.navIconWrap, (screen === item.id || (screen === "profile-settings" && item.id === "profile")) && styles.navIconActive, item.id === "create" && styles.navCreate]}>
+                <Ionicons name={item.icon} size={item.id === "create" ? 25 : 20} color={item.id === "create" ? "#fff" : (screen === item.id || (screen === "profile-settings" && item.id === "profile")) ? c.orange : c.muted} />
               </View>
-              <Text style={[styles.navLabel, screen === item.id && styles.navLabelActive]}>{item.label}</Text>
+              <Text style={[styles.navLabel, (screen === item.id || (screen === "profile-settings" && item.id === "profile")) && styles.navLabelActive]}>{item.label}</Text>
             </Pressable>
           ))}
         </View>
 
         {!!toast && (
           <Pressable onPress={() => setToast("")} style={styles.toast}>
-            <Ionicons name="checkmark-circle" color={c.mint} size={17} />
+            <Ionicons
+              name={/could not|failed|required|allow/i.test(toast) ? "alert-circle" : "checkmark-circle"}
+              color={/could not|failed|required|allow/i.test(toast) ? "#ff9388" : c.mint}
+              size={17}
+            />
             <Text style={styles.toastText}>{toast}</Text>
           </Pressable>
         )}
@@ -815,6 +924,7 @@ function ExploreScreen({
   onQuery,
   users,
   posts,
+  loading,
   onAction,
   onComment,
   onShare,
@@ -825,6 +935,7 @@ function ExploreScreen({
   onQuery: (value: string) => void;
   users: SearchUser[];
   posts: Post[];
+  loading: boolean;
   onAction: (post: Post, action: "like" | "bookmark") => void;
   onComment: (postId: string) => void;
   onShare: (post: Post) => void;
@@ -847,6 +958,7 @@ function ExploreScreen({
         </View>
       ) : (
         <>
+          {loading && <ActivityIndicator color={c.orange} style={{ marginVertical: 12 }} />}
           {users.length > 0 && (
             <>
               <Text style={styles.sectionEyebrow}>PEOPLE</Text>
@@ -884,12 +996,14 @@ function ExploreScreen({
   );
 }
 
-function AlertsScreen({ items }: { items: NotificationItem[] }) {
+function AlertsScreen({ items, loading }: { items: NotificationItem[]; loading: boolean }) {
   return (
     <ScrollView style={styles.secondaryScreen} contentContainerStyle={styles.secondaryContent}>
       <Text style={styles.eyebrow}>STAY IN THE LOOP</Text>
       <Text style={styles.screenTitle}>Your notifications</Text>
-      {items.length === 0 ? (
+      {loading ? (
+        <View style={styles.dataLoading}><ActivityIndicator color={c.orange} /><Text style={styles.muted}>Loading notifications…</Text></View>
+      ) : items.length === 0 ? (
         <View style={styles.emptyCard}>
           <View style={styles.emptyIcon}><Ionicons name="notifications-outline" color={c.orange} size={25} /></View>
           <Text style={styles.emptyTitle}>All caught up</Text>
@@ -917,11 +1031,13 @@ function AlertsScreen({ items }: { items: NotificationItem[] }) {
 
 function SavedScreen({
   posts,
+  loading,
   onAction,
   onComment,
   onShare,
 }: {
   posts: Post[];
+  loading: boolean;
   onAction: (post: Post, action: "like" | "bookmark") => void;
   onComment: (postId: string) => void;
   onShare: (post: Post) => void;
@@ -939,11 +1055,13 @@ function SavedScreen({
         </>
       }
       ListEmptyComponent={
-        <View style={styles.emptyCard}>
-          <View style={styles.emptyIcon}><Ionicons name="bookmark-outline" color={c.orange} size={25} /></View>
-          <Text style={styles.emptyTitle}>Your reading list starts here</Text>
-          <Text style={styles.emptyCopy}>Save posts from your feed and come back when you have a minute.</Text>
-        </View>
+        loading
+          ? <View style={styles.dataLoading}><ActivityIndicator color={c.orange} /><Text style={styles.muted}>Loading saved posts…</Text></View>
+          : <View style={styles.emptyCard}>
+              <View style={styles.emptyIcon}><Ionicons name="bookmark-outline" color={c.orange} size={25} /></View>
+              <Text style={styles.emptyTitle}>Your reading list starts here</Text>
+              <Text style={styles.emptyCopy}>Save posts from your feed and come back when you have a minute.</Text>
+            </View>
       }
       showsVerticalScrollIndicator={false}
     />
@@ -1012,6 +1130,12 @@ const styles = StyleSheet.create({
   action: { flexDirection: "row", alignItems: "center", gap: 5, minHeight: 25 },
   actionCount: { color: c.muted, fontSize: 10, fontWeight: "600" },
   loading: { alignItems: "center", gap: 11, paddingVertical: 42 },
+  dataLoading: { minHeight: 150, alignItems: "center", justifyContent: "center", gap: 12, padding: 20 },
+  startupBrand: { alignItems: "center" },
+  startupLogo: { width: 92, height: 92, borderRadius: 25 },
+  startupName: { color: c.ink, fontSize: 32, fontWeight: "900", letterSpacing: -1.5, marginTop: 15 },
+  startupTagline: { color: c.muted, fontSize: 12, marginTop: 6 },
+  startupSpinner: { position: "absolute", bottom: 52 },
   muted: { color: c.muted, fontSize: 12 },
   emptyCard: { marginTop: 15, backgroundColor: c.surface, borderRadius: 22, borderWidth: 1, borderColor: c.line, padding: 25, alignItems: "center" },
   emptyIcon: { width: 52, height: 52, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(255,100,46,.12)", marginBottom: 13 },
@@ -1036,6 +1160,10 @@ const styles = StyleSheet.create({
   profileHandle: { color: c.muted, fontSize: 12, marginTop: 3 },
   profileDivider: { width: "100%", height: 1, backgroundColor: c.line, marginVertical: 17 },
   profileCopy: { color: c.muted, fontSize: 12 },
+  profileBio: { color: c.ink, fontSize: 12, lineHeight: 18, textAlign: "center", marginTop: 10 },
+  profileHobbies: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 6, marginTop: 10 },
+  profileHobby: { color: c.mint, fontSize: 9, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 99, backgroundColor: "rgba(71,221,176,.1)" },
+  profileLink: { color: c.orange, fontSize: 10, marginTop: 8 },
   logout: { flexDirection: "row", gap: 8, alignItems: "center", alignSelf: "center", padding: 15, marginTop: 10 },
   logoutText: { color: "#ff847a", fontWeight: "600", fontSize: 12 },
   savedLink: { width: "100%", flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 13, paddingHorizontal: 13, marginTop: 11, borderWidth: 1, borderColor: c.line, borderRadius: 13, backgroundColor: c.surface },

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Image,
+  Linking,
   Modal,
   Pressable,
   ScrollView,
@@ -24,6 +25,8 @@ type ProfilePayload = {
     location: string | null;
     website: string | null;
     designation: string | null;
+    socialLinks: Record<string, string> | null;
+    hobbies: string[];
     image: string | null;
     isPrivate: boolean;
     counts: { followers: number; following: number; posts: number };
@@ -151,6 +154,7 @@ export function UserProfileScreen({
     username: profile.user.username,
     image: profile.user.image,
   };
+  const website = profile.user.website;
   const followLabel = profile.viewer.following
     ? "Following"
     : profile.viewer.followRequested
@@ -171,7 +175,25 @@ export function UserProfileScreen({
         {!!profile.user.designation && <Text style={styles.detail}>{profile.user.designation}</Text>}
         {!!profile.user.bio && <Text style={styles.bio}>{profile.user.bio}</Text>}
         {!!profile.user.location && <Text style={styles.detail}>{profile.user.location}</Text>}
-        {!!profile.user.website && <Text style={styles.detail}>{profile.user.website}</Text>}
+        {!!profile.user.website && (
+          <Pressable onPress={() => void Linking.openURL(website || "").catch((e) => setError(e instanceof Error ? e.message : "Could not open website"))}>
+            <Text style={styles.link}>{website}</Text>
+          </Pressable>
+        )}
+        {!!profile.user.hobbies.length && (
+          <View style={styles.hobbies}>
+            {profile.user.hobbies.map((hobby) => <Text key={hobby} style={styles.hobby}>{hobby}</Text>)}
+          </View>
+        )}
+        {!!Object.keys(profile.user.socialLinks || {}).length && (
+          <View style={styles.links}>
+            {Object.entries(profile.user.socialLinks || {}).map(([label, url]) => (
+              <Pressable key={label} onPress={() => void Linking.openURL(url).catch((e) => setError(e instanceof Error ? e.message : "Could not open profile link"))} style={styles.linkChip}>
+                <Text style={styles.link}>{label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        )}
 
         <View style={styles.counts}>
           <View style={styles.countItem}>
@@ -281,6 +303,11 @@ const styles = StyleSheet.create({
   handle: { color: c.muted, fontSize: 11, marginTop: 4 },
   detail: { color: c.muted, fontSize: 11, marginTop: 7 },
   bio: { color: c.ink, fontSize: 13, lineHeight: 19, textAlign: "center", marginTop: 12 },
+  link: { color: c.orange, fontSize: 11, marginTop: 8 },
+  hobbies: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 6, marginTop: 11 },
+  hobby: { color: c.mint, fontSize: 9, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 99, backgroundColor: "rgba(71,221,176,.1)" },
+  links: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7, marginTop: 5 },
+  linkChip: { paddingHorizontal: 9, paddingVertical: 5, borderRadius: 99, borderWidth: 1, borderColor: c.line },
   counts: { width: "100%", flexDirection: "row", justifyContent: "space-around", borderTopWidth: 1, borderTopColor: c.line, marginTop: 18, paddingTop: 15 },
   countItem: { minWidth: 70, alignItems: "center", paddingHorizontal: 5 },
   countValue: { color: c.ink, fontSize: 16, fontWeight: "800" },
