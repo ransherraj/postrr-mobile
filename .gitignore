@@ -1,0 +1,32 @@
+# dependencies
+node_modules/
+
+# expo & caches
+.expo/
+.expo-home/
+.gradle/
+.npm-cache/
+dist/
+web-build/
+
+# native build outputs
+android/
+ios/
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.orig.*
+
+# env files (NEVER commit)
+.env
+.env.*
+!.env.example
+
+# misc
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+.DS_Store
+Thumbs.db

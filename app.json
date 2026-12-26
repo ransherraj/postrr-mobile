@@ -1,0 +1,32 @@
+{
+  "expo": {
+    "name": "Postrr",
+    "slug": "postrr",
+    "scheme": [
+      "postrr",
+      "com.postrr.app"
+    ],
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "splash": {
+      "backgroundColor": "#09090f"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.postrr.app"
+    },
+    "android": {
+      "package": "com.postrr.app",
+      "adaptiveIcon": {
+        "backgroundColor": "#09090f"
+      }
+    },
+    "plugins": [
+      "expo-dev-client",
+      "expo-secure-store",
+      "expo-web-browser",
+      "expo-font"
+    ]
+  }
+}
