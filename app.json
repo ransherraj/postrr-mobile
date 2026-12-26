@@ -30,6 +30,7 @@
     "plugins": [
       "expo-dev-client",
       "expo-secure-store",
+      "expo-notifications",
       "expo-web-browser",
       "expo-font",
       "expo-video",

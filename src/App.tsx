@@ -23,6 +23,9 @@ import { StatusBar as ExpoStatusBar } from "expo-status-bar";
 import * as SecureStore from "expo-secure-store";
 import * as Google from "expo-auth-session/providers/google";
 import * as WebBrowser from "expo-web-browser";
+import * as Notifications from "expo-notifications";
+import * as Device from "expo-device";
+import Constants from "expo-constants";
 import { Ionicons } from "@expo/vector-icons";
 import { api, API_URL, formatBytes, Post, PostKind, resolveMediaUrl, SearchUser, User } from "./api";
 import { c } from "./theme";
@@ -30,8 +33,17 @@ import { VideoPlayer } from "./components/VideoPlayer";
 import { CommentsModal } from "./components/CommentsModal";
 import { ChatScreen } from "./components/ChatScreen";
 import { CreateScreen } from "./components/CreateScreen";
+import { UserProfileScreen } from "./components/UserProfileScreen";
 
 WebBrowser.maybeCompleteAuthSession();
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowBanner: true,
+    shouldShowList: true,
+    shouldPlaySound: true,
+    shouldSetBadge: true,
+  }),
+});
 const APP_ICON = require("../assets/icon.png");
 
 const tabs = ["For you", "Following", "Popular", "Reels", "Jobs", "Files"] as const;
@@ -221,6 +233,9 @@ export default function App() {
   const [activeStory, setActiveStory] = useState<Post | null>(null);
   const [commentPostId, setCommentPostId] = useState<string | null>(null);
   const [chatPeer, setChatPeer] = useState<SearchUser | null>(null);
+  const [profileUsername, setProfileUsername] = useState<string | null>(null);
+  const [profileReturnScreen, setProfileReturnScreen] = useState("explore");
+  const [pushToken, setPushToken] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -275,6 +290,55 @@ export default function App() {
   }, [tab, token]);
 
   useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    if (!token) return;
+    let mounted = true;
+    const responseSubscription = Notifications.addNotificationResponseReceivedListener((response) => {
+      const type = response.notification.request.content.data?.type;
+      setScreen(type === "MESSAGE" ? "chat" : "alerts");
+    });
+
+    const registerForPushNotifications = async () => {
+      if (Platform.OS === "web" || !Device.isDevice) return;
+      if (Platform.OS === "android") {
+        await Notifications.setNotificationChannelAsync("default", {
+          name: "Default",
+          importance: Notifications.AndroidImportance.MAX,
+          vibrationPattern: [0, 250, 250, 250],
+          lightColor: "#FF642E",
+        });
+      }
+      let permission = await Notifications.getPermissionsAsync();
+      if (permission.status !== "granted") permission = await Notifications.requestPermissionsAsync();
+      if (!mounted) return;
+      if (permission.status !== "granted") {
+        setToast("Enable notifications in your phone settings to receive message alerts");
+        return;
+      }
+      const projectId =
+        Constants.easConfig?.projectId ??
+        Constants.expoConfig?.extra?.eas?.projectId ??
+        process.env.EXPO_PUBLIC_EAS_PROJECT_ID;
+      if (!projectId) throw new Error("Push notifications require an EAS project ID.");
+      const result = await Notifications.getExpoPushTokenAsync({ projectId });
+      if (!mounted) return;
+      await api("/api/me/push-token", token, {
+        method: "POST",
+        body: JSON.stringify({ token: result.data }),
+      });
+      setPushToken(result.data);
+    };
+
+    void registerForPushNotifications().catch((e: unknown) => {
+      console.warn("Push notification registration failed", e);
+      setToast(e instanceof Error ? e.message : "Push notification setup failed");
+    });
+    return () => {
+      mounted = false;
+      responseSubscription.remove();
+    };
+  }, [token]);
 
   useEffect(() => {
     if (!token || screen !== "alerts") return;
@@ -367,9 +431,20 @@ export default function App() {
   };
 
   const logout = async () => {
+    if (token && pushToken) {
+      try {
+        await api("/api/me/push-token", token, {
+          method: "DELETE",
+          body: JSON.stringify({ token: pushToken }),
+        });
+      } catch (e) {
+        console.warn("Could not unregister this device's push token", e);
+      }
+    }
     await SecureStore.deleteItemAsync("postrr.session");
     setToken(null);
     setUser(null);
+    setPushToken(null);
     setPosts([]);
     setStories([]);
   };
@@ -522,6 +597,19 @@ export default function App() {
               <View style={styles.profileDivider} />
               <Text style={styles.profileCopy}>Your posts, chats, and saved items live here.</Text>
             </View>
+            <Pressable
+              onPress={() => {
+                if (!user.username) return;
+                setProfileUsername(user.username);
+                setProfileReturnScreen("profile");
+                setScreen("user-profile");
+              }}
+              style={styles.savedLink}
+            >
+              <Ionicons name="people-outline" color={c.mint} size={18} />
+              <Text style={styles.savedLinkText}>Followers & following</Text>
+              <Ionicons name="chevron-forward" color={c.muted} size={16} />
+            </Pressable>
             <Pressable onPress={() => setScreen("saved")} style={styles.savedLink}>
               <Ionicons name="bookmark-outline" color={c.mint} size={18} />
               <Text style={styles.savedLinkText}>Saved posts</Text>
@@ -547,9 +635,22 @@ export default function App() {
             onComment={(id) => setCommentPostId(id)}
             onShare={onSharePost}
             onMessageUser={(person) => { setChatPeer(person); setScreen("chat"); }}
+            onViewProfile={(person) => {
+              if (!person.username) return;
+              setProfileUsername(person.username);
+              setProfileReturnScreen("explore");
+              setScreen("user-profile");
+            }}
           />
         ) : screen === "alerts" ? (
           <AlertsScreen items={notifications} />
+        ) : screen === "user-profile" && profileUsername ? (
+          <UserProfileScreen
+            token={token}
+            username={profileUsername}
+            onBack={() => setScreen(profileReturnScreen)}
+            onMessage={(person) => { setChatPeer(person); setScreen("chat"); }}
+          />
         ) : screen === "saved" ? (
           <SavedScreen posts={savedPosts} onAction={act} onComment={(id) => setCommentPostId(id)} onShare={onSharePost} />
         ) : null}
@@ -718,6 +819,7 @@ function ExploreScreen({
   onComment,
   onShare,
   onMessageUser,
+  onViewProfile,
 }: {
   query: string;
   onQuery: (value: string) => void;
@@ -727,6 +829,7 @@ function ExploreScreen({
   onComment: (postId: string) => void;
   onShare: (post: Post) => void;
   onMessageUser: (person: SearchUser) => void;
+  onViewProfile: (person: SearchUser) => void;
 }) {
   return (
     <ScrollView style={styles.secondaryScreen} contentContainerStyle={styles.secondaryContent} keyboardShouldPersistTaps="handled">
@@ -749,11 +852,17 @@ function ExploreScreen({
               <Text style={styles.sectionEyebrow}>PEOPLE</Text>
               {users.map((person) => (
                 <View key={person.id} style={styles.personRow}>
-                  <Avatar user={{ name: person.name, username: person.username, image: person.image }} size={41} />
-                  <View style={{ flex: 1 }}>
+                  <Pressable onPress={() => onViewProfile(person)}>
+                    <Avatar user={{ name: person.name, username: person.username, image: person.image }} size={41} />
+                  </Pressable>
+                  <Pressable onPress={() => onViewProfile(person)} style={{ flex: 1 }}>
                     <Text style={styles.authorName}>{person.name || person.username}</Text>
                     <Text style={styles.handle}>@{person.username}</Text>
-                  </View>
+                  </Pressable>
+                  <Pressable onPress={() => onViewProfile(person)} style={styles.profileChip}>
+                    <Ionicons name="person-circle-outline" size={14} color={c.ink} />
+                    <Text style={styles.profileChipText}>Profile</Text>
+                  </Pressable>
                   <Pressable onPress={() => onMessageUser(person)} style={styles.msgChip}>
                     <Ionicons name="chatbubble-outline" size={14} color="#fff" />
                     <Text style={styles.msgChipText}>Chat</Text>
@@ -937,6 +1046,8 @@ const styles = StyleSheet.create({
   searchInput: { color: c.ink, fontSize: 13, flex: 1, paddingVertical: 10 },
   sectionEyebrow: { color: c.muted, fontSize: 9, letterSpacing: 1.7, fontWeight: "800", marginTop: 9, marginBottom: 9 },
   personRow: { minHeight: 62, backgroundColor: c.surface, borderRadius: 15, borderWidth: 1, borderColor: c.line, padding: 10, flexDirection: "row", alignItems: "center", gap: 10, marginBottom: 8 },
+  profileChip: { flexDirection: "row", alignItems: "center", gap: 4, borderRadius: 10, borderWidth: 1, borderColor: c.line, paddingHorizontal: 8, paddingVertical: 7 },
+  profileChipText: { color: c.ink, fontSize: 10, fontWeight: "600" },
   msgChip: { flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: c.orange, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 7 },
   msgChipText: { color: "#fff", fontSize: 11, fontWeight: "700" },
   alertRow: { minHeight: 70, backgroundColor: c.surface, borderRadius: 16, borderWidth: 1, borderColor: c.line, padding: 12, flexDirection: "row", alignItems: "center", gap: 10, marginBottom: 8 },
