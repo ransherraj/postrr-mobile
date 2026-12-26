@@ -60,11 +60,21 @@ export function UserProfileScreen({
   username,
   onBack,
   onMessage,
+  currentUserId,
+  onPostAction,
+  onSharePost,
+  onComment,
+  onManagePost,
 }: {
   token: string;
   username: string;
   onBack: () => void;
   onMessage: (person: SearchUser) => void;
+  currentUserId: string;
+  onSharePost: (post: Post) => void;
+  onComment: (postId: string) => void;
+  onManagePost: (post: Post) => void;
+  onPostAction: (post: Post, action: "like" | "bookmark") => Promise<{ liked?: boolean; bookmarked?: boolean } | undefined>;
 }) {
   const [profile, setProfile] = useState<ProfilePayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -88,6 +98,18 @@ export function UserProfileScreen({
       setLoading(false);
     }
   }, [token, username]);
+
+  const togglePostLike = async (post: Post) => {
+    const result = await onPostAction(post, "like");
+    const liked = result?.liked;
+    if (typeof liked !== "boolean") return;
+    setProfile((current) => current ? {
+      ...current,
+      posts: current.posts.map((item) => item.id === post.id
+        ? { ...item, liked, likeCount: Math.max(0, item.likeCount + (liked ? 1 : -1)) }
+        : item),
+    } : current);
+  };
 
   useEffect(() => {
     void loadProfile();
@@ -254,6 +276,24 @@ export function UserProfileScreen({
             <View key={post.id} style={styles.postCard}>
               {!!post.caption && <Text style={styles.postCaption}>{post.caption}</Text>}
               <Text style={styles.postMeta}>{post.likeCount} likes · {post.commentCount} comments</Text>
+              <View style={styles.postActions}>
+                <Pressable onPress={() => void togglePostLike(post)} style={styles.postAction}>
+                  <Ionicons name={post.liked ? "heart" : "heart-outline"} color={post.liked ? c.orange : c.muted} size={18} />
+                  <Text style={styles.postActionText}>{post.likeCount}</Text>
+                </Pressable>
+                <Pressable onPress={() => onComment(post.id)} style={styles.postAction}>
+                  <Ionicons name="chatbubble-ellipses-outline" color={c.muted} size={17} />
+                  <Text style={styles.postActionText}>{post.commentCount}</Text>
+                </Pressable>
+                <Pressable onPress={() => onSharePost(post)} style={styles.postAction}>
+                  <Ionicons name="paper-plane-outline" color={c.muted} size={17} />
+                </Pressable>
+                {profile.viewer.isSelf && post.author.id === currentUserId && (
+                  <Pressable onPress={() => onManagePost(post)} style={styles.postAction}>
+                    <Ionicons name="ellipsis-horizontal" color={c.muted} size={18} />
+                  </Pressable>
+                )}
+              </View>
             </View>
           ))}
         </>
@@ -324,6 +364,9 @@ const styles = StyleSheet.create({
   postCard: { padding: 14, marginTop: 9, backgroundColor: c.surface, borderRadius: 16, borderWidth: 1, borderColor: c.line },
   postCaption: { color: c.ink, fontSize: 13, lineHeight: 19 },
   postMeta: { color: c.muted, fontSize: 10, marginTop: 9 },
+  postActions: { flexDirection: "row", alignItems: "center", gap: 18, marginTop: 12, paddingTop: 10, borderTopColor: c.line, borderTopWidth: 1 },
+  postAction: { minHeight: 32, flexDirection: "row", alignItems: "center", gap: 5 },
+  postActionText: { color: c.muted, fontSize: 10, fontWeight: "600" },
   error: { color: "#ff9388", fontSize: 11, marginTop: 10 },
   retryButton: { alignSelf: "center", padding: 12, marginTop: 10, borderRadius: 12, backgroundColor: c.orange },
   modalBackdrop: { flex: 1, justifyContent: "flex-end", backgroundColor: "rgba(0,0,0,.6)" },

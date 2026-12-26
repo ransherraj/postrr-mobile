@@ -1,14 +1,24 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { Ionicons } from "@expo/vector-icons";
 import { c } from "../theme";
+import { MediaLoadingOverlay } from "./MediaImage";
 
-function ActiveVideo({ uri, height, autoPlay, loop }: { uri: string; height: number; autoPlay: boolean; loop: boolean }) {
+function ActiveVideo({ uri, height, isActive, loop }: { uri: string; height: number; isActive: boolean; loop: boolean }) {
   const player = useVideoPlayer(uri, (instance) => {
     instance.loop = loop;
-    if (autoPlay) instance.play();
   });
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    setLoading(true);
+  }, [uri]);
+
+  useEffect(() => {
+    if (isActive) player.play();
+    else player.pause();
+  }, [isActive, player]);
 
   return (
     <View style={[styles.wrap, { height }]}>
@@ -19,7 +29,9 @@ function ActiveVideo({ uri, height, autoPlay, loop }: { uri: string; height: num
         nativeControls
         fullscreenOptions={{ enable: true }}
         allowsPictureInPicture
+        onFirstFrameRender={() => setLoading(false)}
       />
+      {loading && <MediaLoadingOverlay />}
     </View>
   );
 }
@@ -30,14 +42,19 @@ export function VideoPlayer({
   autoPlay = false,
   loop = false,
   lazy = false,
+  isActive = false,
 }: {
   uri: string;
   height?: number;
   autoPlay?: boolean;
   loop?: boolean;
   lazy?: boolean;
+  isActive?: boolean;
 }) {
   const [activated, setActivated] = useState(!lazy || autoPlay);
+  useEffect(() => {
+    if (isActive || autoPlay) setActivated(true);
+  }, [autoPlay, isActive]);
 
   if (!activated) {
     return (
@@ -50,7 +67,7 @@ export function VideoPlayer({
     );
   }
 
-  return <ActiveVideo uri={uri} height={height} autoPlay={autoPlay || lazy} loop={loop} />;
+  return <ActiveVideo uri={uri} height={height} isActive={isActive || autoPlay} loop={loop} />;
 }
 
 const styles = StyleSheet.create({

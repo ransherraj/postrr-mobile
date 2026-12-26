@@ -13,6 +13,7 @@ import {
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
+import { File } from "expo-file-system";
 import { Ionicons } from "@expo/vector-icons";
 import {
   api,
@@ -77,7 +78,8 @@ export function CreateScreen({
     if (result.canceled || !result.assets?.[0]) return;
     const asset = result.assets[0];
     const isVideo = asset.type === "video" || (asset.mimeType?.startsWith("video/") ?? false);
-    const size = asset.fileSize || 0;
+    const localSize = new File(asset.uri).size;
+    const size = localSize > 0 ? localSize : asset.fileSize || 0;
     if (size > MAX_MEDIA_BYTES) {
       setError("Selected file exceeds 100 MB limit.");
       return;

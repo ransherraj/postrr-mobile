@@ -67,6 +67,8 @@ export type Post = {
   commentCount: number;
   liked: boolean;
   bookmarked: boolean;
+  edited?: boolean;
+  views?: number;
   details?: PostDetails | null;
 };
 
@@ -125,6 +127,8 @@ export type ChatMessage = {
   createdAt: string;
   sender?: SearchUser | null;
   readBy?: string[];
+  liked?: boolean;
+  likeCount?: number;
 };
 
 export type PickedFile = {
@@ -151,7 +155,9 @@ export async function uploadMedia(
   allowAnyFile: boolean,
   onProgress?: (fraction: number) => void,
 ): Promise<UploadCompleteResult> {
-  if (file.size <= 0 || file.size > MAX_MEDIA_BYTES) {
+  const localFile = new File(file.uri);
+  const actualSize = localFile.size > 0 ? localFile.size : file.size;
+  if (!Number.isSafeInteger(actualSize) || actualSize <= 0 || actualSize > MAX_MEDIA_BYTES) {
     throw new Error("File must be between 1 byte and 100 MB");
   }
   const presign = await api<{
@@ -166,12 +172,10 @@ export async function uploadMedia(
     body: JSON.stringify({
       filename: file.name,
       mimeType: file.mimeType || "application/octet-stream",
-      size: file.size,
+      size: actualSize,
       allowAnyFile,
     }),
   });
-
-  const localFile = new File(file.uri);
 
   if (presign.driver === "s3") {
     const task = localFile.createUploadTask(presign.uploadUrl, {

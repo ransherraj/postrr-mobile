@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
+  Alert,
   ActivityIndicator,
   Easing,
   FlatList,
   Image,
+  KeyboardAvoidingView,
   Linking,
   Modal,
   PermissionsAndroid,
@@ -19,7 +21,8 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import type { ViewToken } from "react-native";
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { LinearGradient } from "expo-linear-gradient";
 import { StatusBar as ExpoStatusBar } from "expo-status-bar";
 import * as SecureStore from "expo-secure-store";
@@ -36,7 +39,7 @@ import {
 } from "@react-native-firebase/messaging";
 import notifee, { AndroidImportance, EventType } from "@notifee/react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { api, API_URL, formatBytes, Post, PostKind, resolveMediaUrl, SearchUser, User } from "./api";
+import { api, API_URL, formatBytes, Post, PostDetails, PostKind, resolveMediaUrl, SearchUser, User } from "./api";
 import { c } from "./theme";
 import { VideoPlayer } from "./components/VideoPlayer";
 import { CommentsModal } from "./components/CommentsModal";
@@ -44,6 +47,7 @@ import { ChatScreen } from "./components/ChatScreen";
 import { CreateScreen } from "./components/CreateScreen";
 import { UserProfileScreen } from "./components/UserProfileScreen";
 import { ProfileEditorScreen } from "./components/ProfileEditorScreen";
+import { MediaImage } from "./components/MediaImage";
 
 WebBrowser.maybeCompleteAuthSession();
 const APP_ICON = require("../assets/icon.png");
@@ -67,6 +71,7 @@ const tabParam: Record<(typeof tabs)[number], string> = {
 
 type FeedPayload = { items: Post[]; nextCursor: string | null };
 type StoryPayload = { items: Post[] };
+type StoryGroup = { id: string; author: Post["author"]; stories: Post[] };
 type NotificationItem = { id: string; type: string; createdAt: string; readAt: string | null; actor?: SearchUser | null };
 
 function initials(value?: string | null) {
@@ -94,6 +99,21 @@ function relative(date: string) {
   if (mins < 60) return `${mins}m`;
   if (mins < 1440) return `${Math.floor(mins / 60)}h`;
   return `${Math.floor(mins / 1440)}d`;
+}
+
+function useVisibleVideoId() {
+  const [visibleVideoId, setVisibleVideoId] = useState<string | null>(null);
+  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 35, minimumViewTime: 120 }).current;
+  const onViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: ViewToken[] }) => {
+    const visibleVideo = viewableItems.find(({ item, isViewable }) =>
+      isViewable && item && typeof item === "object" && "mediaType" in item && item.mediaType === "VIDEO",
+    );
+    const id = visibleVideo?.item && typeof visibleVideo.item === "object" && "id" in visibleVideo.item
+      ? String(visibleVideo.item.id)
+      : null;
+    setVisibleVideoId(id);
+  }).current;
+  return { visibleVideoId, viewabilityConfig, onViewableItemsChanged };
 }
 
 function StartupScreen() {
@@ -217,6 +237,7 @@ export default function App() {
   const [posts, setPosts] = useState<Post[]>([]);
   const [stories, setStories] = useState<Post[]>([]);
   const [activeStory, setActiveStory] = useState<Post | null>(null);
+  const [editingPost, setEditingPost] = useState<Post | null>(null);
   const [commentPostId, setCommentPostId] = useState<string | null>(null);
   const [chatPeer, setChatPeer] = useState<SearchUser | null>(null);
   const [profileUsername, setProfileUsername] = useState<string | null>(null);
@@ -238,6 +259,33 @@ export default function App() {
   const [savedPosts, setSavedPosts] = useState<Post[]>([]);
   const [savedLoading, setSavedLoading] = useState(false);
   const tab = tabParam[selectedTab];
+  const feedVideos = useVisibleVideoId();
+  const closeStory = useCallback(() => setActiveStory(null), []);
+  const storyGroups = useMemo(() => {
+    const grouped = new Map<string, Post[]>();
+    for (const story of stories) {
+      const id = story.author.id || story.author.username || story.id;
+      grouped.set(id, [...(grouped.get(id) ?? []), story]);
+    }
+    return [...grouped.entries()]
+      .map(([id, items]) => ({
+        id,
+        author: items[0].author,
+        stories: items.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()),
+      }))
+      .sort((a, b) => new Date(b.stories[b.stories.length - 1].createdAt).getTime() - new Date(a.stories[a.stories.length - 1].createdAt).getTime());
+  }, [stories]);
+  const activeStoryGroupIndex = storyGroups.findIndex((group) => group.stories.some((item) => item.id === activeStory?.id));
+  const activeStoryGroup = activeStoryGroupIndex >= 0 ? storyGroups[activeStoryGroupIndex] : null;
+  const nextStoryGroup = useCallback(() => {
+    const nextGroup = storyGroups[activeStoryGroupIndex + 1];
+    if (nextGroup) setActiveStory(nextGroup.stories[0]);
+    else setActiveStory(null);
+  }, [activeStoryGroupIndex, storyGroups]);
+  const previousStoryGroup = useCallback(() => {
+    const previousGroup = storyGroups[activeStoryGroupIndex - 1];
+    if (previousGroup) setActiveStory(previousGroup.stories[previousGroup.stories.length - 1]);
+  }, [activeStoryGroupIndex, storyGroups]);
 
   const registerPushToken = useCallback(async (isCurrent?: () => boolean) => {
     if (!token || !user?.onboardingComplete || Platform.OS !== "android") return;
@@ -449,7 +497,7 @@ export default function App() {
   }, []);
 
   const act = async (post: Post, action: "like" | "bookmark") => {
-    if (!token) return;
+    if (!token) return undefined;
     try {
       const result = await api<{ liked?: boolean; bookmarked?: boolean }>(`/api/posts/${post.id}/${action}`, token, { method: "POST" });
       const patch = (item: Post) =>
@@ -462,12 +510,16 @@ export default function App() {
             }
           : item;
       setPosts((items) => items.map(patch));
+      setStories((items) => items.map(patch));
       setSearchPosts((items) => items.map(patch));
       setSavedPosts((items) =>
         action === "bookmark" && !result.bookmarked ? items.filter((item) => item.id !== post.id) : items.map(patch),
       );
+      setActiveStory((item) => item?.id === post.id ? patch(item) : item);
+      return result;
     } catch (e) {
       setToast(e instanceof Error ? e.message : "Action failed");
+      return undefined;
     }
   };
 
@@ -476,11 +528,47 @@ export default function App() {
     setPosts((items) => items.map(bump));
     setSearchPosts((items) => items.map(bump));
     setSavedPosts((items) => items.map(bump));
+    setStories((items) => items.map(bump));
+    setActiveStory((item) => item?.id === postId ? bump(item) : item);
   };
 
   const onSharePost = (post: Post) => {
     const link = `${API_URL}/p/${post.id}`;
-    void Share.share({ message: `${post.caption}\n\n${link}` }).catch(() => {});
+    void Share.share({ message: `${post.caption}\n\n${link}` }).catch((e) => {
+      setToast(e instanceof Error ? e.message : "Could not share post");
+    });
+  };
+
+  const updatePostInLists = (updated: Post) => {
+    const replace = (item: Post) => item.id === updated.id ? updated : item;
+    setPosts((items) => items.map(replace));
+    setStories((items) => items.map(replace));
+    setSearchPosts((items) => items.map(replace));
+    setSavedPosts((items) => items.map(replace));
+    setActiveStory((item) => item?.id === updated.id ? updated : item);
+  };
+
+  const deletePost = async (post: Post) => {
+    if (!token) return;
+    try {
+      await api(`/api/posts/${post.id}`, token, { method: "DELETE" });
+      setPosts((items) => items.filter((item) => item.id !== post.id));
+      setStories((items) => items.filter((item) => item.id !== post.id));
+      setSearchPosts((items) => items.filter((item) => item.id !== post.id));
+      setSavedPosts((items) => items.filter((item) => item.id !== post.id));
+      setActiveStory((item) => item?.id === post.id ? null : item);
+      setToast("Post deleted");
+    } catch (e) {
+      setToast(e instanceof Error ? e.message : "Could not delete post");
+    }
+  };
+
+  const managePost = (post: Post) => {
+    Alert.alert("Manage post", undefined, [
+      { text: "Cancel", style: "cancel" },
+      { text: "Edit", onPress: () => setEditingPost(post) },
+      { text: "Delete", style: "destructive", onPress: () => { void deletePost(post); } },
+    ]);
   };
 
   const onPublished = (created: Post) => {
@@ -579,7 +667,19 @@ export default function App() {
           <FlatList
             data={posts}
             keyExtractor={(item) => item.id}
-            renderItem={({ item }) => <PostCard post={item} onAction={act} onComment={(id) => setCommentPostId(id)} onShare={onSharePost} />}
+            viewabilityConfig={feedVideos.viewabilityConfig}
+            onViewableItemsChanged={feedVideos.onViewableItemsChanged}
+            renderItem={({ item }) => (
+              <PostCard
+                post={item}
+                currentUserId={user.id}
+                isVideoActive={feedVideos.visibleVideoId === item.id}
+                onAction={act}
+                onComment={(id) => setCommentPostId(id)}
+                onShare={onSharePost}
+                onManage={managePost}
+              />
+            )}
             ListHeaderComponent={
               <>
                 <View style={styles.hero}>
@@ -597,13 +697,13 @@ export default function App() {
                     <View style={styles.yourStory}><Ionicons name="add" color={c.orange} size={23} /></View>
                     <Text style={styles.storyName}>Your story</Text>
                   </Pressable>
-                  {stories.map((story) => (
-                    <Pressable key={story.id} style={styles.storyItem} onPress={() => setActiveStory(story)}>
-                      <Avatar user={{ name: story.author.name, username: story.author.username, image: story.author.image }} size={55} ring />
-                      <Text numberOfLines={1} style={styles.storyName}>@{story.author.username || "story"}</Text>
+                  {storyGroups.map((group) => (
+                    <Pressable key={group.id} style={styles.storyItem} onPress={() => setActiveStory(group.stories[0])}>
+                      <Avatar user={{ name: group.author.name, username: group.author.username, image: group.author.image }} size={55} ring />
+                      <Text numberOfLines={1} style={styles.storyName}>@{group.author.username || "story"}</Text>
                     </Pressable>
                   ))}
-                  {stories.length === 0 && (
+                  {storyGroups.length === 0 && (
                     <View style={styles.storyHint}>
                       <Ionicons name="sparkles-outline" size={15} color={c.muted} />
                       <Text style={styles.storyHintText}>Your circle’s stories show up here</Text>
@@ -719,10 +819,12 @@ export default function App() {
             onQuery={setSearchQuery}
             users={searchUsers}
             posts={searchPosts}
+            currentUserId={user.id}
             loading={searchLoading}
             onAction={act}
             onComment={(id) => setCommentPostId(id)}
             onShare={onSharePost}
+            onManage={managePost}
             onMessageUser={(person) => { setChatPeer(person); setScreen("chat"); }}
             onViewProfile={(person) => {
               if (!person.username) return;
@@ -755,37 +857,43 @@ export default function App() {
             username={profileUsername}
             onBack={() => setScreen(profileReturnScreen)}
             onMessage={(person) => { setChatPeer(person); setScreen("chat"); }}
+            currentUserId={user.id}
+            onPostAction={act}
+            onSharePost={onSharePost}
+            onComment={(id) => setCommentPostId(id)}
+            onManagePost={managePost}
           />
         ) : screen === "saved" ? (
-          <SavedScreen posts={savedPosts} loading={savedLoading} onAction={act} onComment={(id) => setCommentPostId(id)} onShare={onSharePost} />
+          <SavedScreen
+            posts={savedPosts}
+            loading={savedLoading}
+            currentUserId={user.id}
+            onAction={act}
+            onComment={(id) => setCommentPostId(id)}
+            onShare={onSharePost}
+            onManage={managePost}
+          />
         ) : null}
 
-        <View style={styles.bottomBar}>
-          {nav.map((item) => (
-            <Pressable
-              key={item.id}
-              onPress={() => (item.id === "create" ? openCreate("POST") : setScreen(item.id))}
-              style={styles.navItem}
-            >
-              <View style={[styles.navIconWrap, (screen === item.id || (screen === "profile-settings" && item.id === "profile")) && styles.navIconActive, item.id === "create" && styles.navCreate]}>
-                <Ionicons name={item.icon} size={item.id === "create" ? 25 : 20} color={item.id === "create" ? "#fff" : (screen === item.id || (screen === "profile-settings" && item.id === "profile")) ? c.orange : c.muted} />
-              </View>
-              <Text style={[styles.navLabel, (screen === item.id || (screen === "profile-settings" && item.id === "profile")) && styles.navLabelActive]}>{item.label}</Text>
-            </Pressable>
-          ))}
-        </View>
+        <BottomNavigation screen={screen} onScreen={setScreen} onCreate={() => openCreate("POST")} />
 
         {!!toast && (
-          <Pressable onPress={() => setToast("")} style={styles.toast}>
-            <Ionicons
-              name={/could not|failed|required|allow/i.test(toast) ? "alert-circle" : "checkmark-circle"}
-              color={/could not|failed|required|allow/i.test(toast) ? "#ff9388" : c.mint}
-              size={17}
-            />
-            <Text style={styles.toastText}>{toast}</Text>
-          </Pressable>
+          <ToastMessage message={toast} onDismiss={() => setToast("")} />
         )}
 
+        <StoryViewerModal
+          story={activeStory}
+          stories={activeStoryGroup?.stories ?? []}
+          currentUserId={user.id}
+          onClose={closeStory}
+          onStoryChange={setActiveStory}
+          onNextGroup={nextStoryGroup}
+          onPreviousGroup={previousStoryGroup}
+          onAction={act}
+          onShare={onSharePost}
+          onComment={setCommentPostId}
+          onManage={managePost}
+        />
         <CommentsModal
           visible={Boolean(commentPostId)}
           postId={commentPostId}
@@ -793,49 +901,293 @@ export default function App() {
           onClose={() => setCommentPostId(null)}
           onCommentAdded={onCommentAdded}
         />
-
-        <StoryViewerModal story={activeStory} onClose={() => setActiveStory(null)} />
+        <EditPostModal
+          post={editingPost}
+          token={token}
+          onClose={() => setEditingPost(null)}
+          onSaved={(updated) => {
+            updatePostInLists(updated);
+            setEditingPost(null);
+            setToast("Post updated");
+          }}
+        />
       </SafeAreaView>
     </SafeAreaProvider>
   );
 }
 
-function StoryViewerModal({ story, onClose }: { story: Post | null; onClose: () => void }) {
+function StoryViewerModal({
+  story,
+  stories,
+  currentUserId,
+  onClose,
+  onStoryChange,
+  onNextGroup,
+  onPreviousGroup,
+  onAction,
+  onShare,
+  onComment,
+  onManage,
+}: {
+  story: Post | null;
+  stories: Post[];
+  currentUserId: string;
+  onClose: () => void;
+  onStoryChange: (story: Post) => void;
+  onNextGroup: () => void;
+  onPreviousGroup: () => void;
+  onAction: (post: Post, action: "like" | "bookmark") => void;
+  onShare: (post: Post) => void;
+  onComment: (postId: string) => void;
+  onManage: (post: Post) => void;
+}) {
+  const progress = useRef(new Animated.Value(0)).current;
+  const storyList = stories.length ? stories : story ? [story] : [];
+  const storyIndex = story ? Math.max(0, storyList.findIndex((item) => item.id === story.id)) : 0;
+  const storyListRef = useRef(storyList);
+  const storyIndexRef = useRef(storyIndex);
+  const onStoryChangeRef = useRef(onStoryChange);
+  const onNextGroupRef = useRef(onNextGroup);
+  const onPreviousGroupRef = useRef(onPreviousGroup);
+  storyListRef.current = storyList;
+  storyIndexRef.current = storyIndex;
+  onStoryChangeRef.current = onStoryChange;
+  onNextGroupRef.current = onNextGroup;
+  onPreviousGroupRef.current = onPreviousGroup;
+  const nextStory = useCallback(() => {
+    const next = storyListRef.current[storyIndexRef.current + 1];
+    if (next) onStoryChangeRef.current(next);
+    else onNextGroupRef.current();
+  }, []);
+  const previousStory = useCallback(() => {
+    const previous = storyListRef.current[storyIndexRef.current - 1];
+    if (previous) onStoryChangeRef.current(previous);
+    else onPreviousGroupRef.current();
+  }, []);
+
+  const storyId = story?.id;
+  const storyDuration = story?.mediaType === "VIDEO" ? 15_000 : 6_000;
+  useEffect(() => {
+    if (!storyId) return;
+    progress.setValue(0);
+    const animation = Animated.timing(progress, {
+      toValue: 1,
+      duration: storyDuration,
+      useNativeDriver: false,
+    });
+    animation.start(({ finished }) => {
+      if (finished) nextStory();
+    });
+    return () => animation.stop();
+  }, [nextStory, progress, storyId, storyDuration]);
+
   if (!story) return null;
   const mediaUri = resolveMediaUrl(story.mediaUrl);
+  const progressWidth = progress.interpolate({ inputRange: [0, 1], outputRange: ["0%", "100%"] });
   return (
     <Modal visible animationType="fade" transparent onRequestClose={onClose}>
       <SafeAreaView style={styles.storyOverlay}>
+        <View style={styles.storyProgressRail}>
+          {storyList.map((item, index) => (
+            <View key={item.id} style={styles.storyProgressTrack}>
+              <Animated.View style={[styles.storyProgressFill, { width: index < storyIndex ? "100%" : index === storyIndex ? progressWidth : "0%" }]} />
+            </View>
+          ))}
+        </View>
         <View style={styles.storyHeader}>
           <Avatar user={{ name: story.author.name, username: story.author.username, image: story.author.image }} size={36} ring />
           <View style={{ flex: 1 }}>
             <Text style={styles.authorName}>{story.author.name || story.author.username}</Text>
             <Text style={styles.handle}>@{story.author.username} · {relative(story.createdAt)}</Text>
           </View>
+          {story.author.id === currentUserId && (
+            <Pressable onPress={() => onManage(story)} style={styles.iconButton} accessibilityLabel="Manage story">
+              <Ionicons name="ellipsis-horizontal" size={19} color="#fff" />
+            </Pressable>
+          )}
           <Pressable onPress={onClose} style={styles.iconButton}>
             <Ionicons name="close" size={20} color="#fff" />
           </Pressable>
         </View>
         <View style={styles.storyStage}>
-          {mediaUri && story.mediaType === "IMAGE" && <Image source={{ uri: mediaUri }} resizeMode="contain" style={styles.storyMedia} />}
+          {mediaUri && story.mediaType === "IMAGE" && <MediaImage uri={mediaUri} resizeMode="contain" style={styles.storyMedia} />}
           {mediaUri && story.mediaType === "VIDEO" && <VideoPlayer uri={mediaUri} height={460} autoPlay loop />}
           {!!story.caption && <Text style={styles.storyCaption}>{story.caption}</Text>}
+          <Pressable
+            accessibilityLabel="Previous story"
+            onPress={previousStory}
+            style={[styles.storyTapZone, styles.storyTapLeft]}
+          />
+          <Pressable accessibilityLabel="Next story" onPress={nextStory} style={[styles.storyTapZone, styles.storyTapRight]} />
+        </View>
+        <View style={styles.storyActions}>
+          <Pressable onPress={() => onAction(story, "like")} style={styles.storyAction}>
+            <Ionicons name={story.liked ? "heart" : "heart-outline"} size={22} color={story.liked ? c.orange : "#fff"} />
+            <Text style={styles.storyActionText}>{story.likeCount}</Text>
+          </Pressable>
+          <Pressable onPress={() => onComment(story.id)} style={styles.storyAction}>
+            <Ionicons name="chatbubble-ellipses-outline" size={21} color="#fff" />
+            <Text style={styles.storyActionText}>{story.commentCount}</Text>
+          </Pressable>
+          <View style={{ flex: 1 }} />
+          <Pressable onPress={() => onShare(story)} style={styles.storyAction}>
+            <Ionicons name="paper-plane-outline" size={21} color="#fff" />
+            <Text style={styles.storyActionText}>Share</Text>
+          </Pressable>
         </View>
       </SafeAreaView>
     </Modal>
   );
 }
 
+function EditPostModal({
+  post,
+  token,
+  onClose,
+  onSaved,
+}: {
+  post: Post | null;
+  token: string;
+  onClose: () => void;
+  onSaved: (post: Post) => void;
+}) {
+  const [caption, setCaption] = useState("");
+  const [details, setDetails] = useState<PostDetails>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setCaption(post?.caption ?? "");
+    setDetails(post?.details ?? {});
+    setError("");
+  }, [post?.id]);
+
+  const save = async () => {
+    if (!post || busy) return;
+    const cleanCaption = caption.trim();
+    if (!cleanCaption) {
+      setError("Caption cannot be empty.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const updated = await api<Post>(`/api/posts/${post.id}`, token, {
+        method: "PATCH",
+        body: JSON.stringify({
+          caption: cleanCaption,
+          ...(post.kind === "JOB" ? { details } : {}),
+        }),
+      });
+      onSaved(updated);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not update post");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setJobDetail = (key: keyof PostDetails, value: string) => {
+    setDetails((current) => ({ ...current, [key]: value }));
+  };
+
+  return (
+    <Modal visible={Boolean(post)} transparent animationType="slide" onRequestClose={onClose}>
+      <View style={styles.editBackdrop}>
+        <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={styles.editSheet}>
+          <View style={styles.editHeader}>
+            <Text style={styles.editTitle}>Edit {post?.kind === "STORY" ? "story" : "post"}</Text>
+            <Pressable onPress={onClose} accessibilityLabel="Close post editor">
+              <Ionicons name="close" size={22} color={c.ink} />
+            </Pressable>
+          </View>
+          <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+            <TextInput
+              value={caption}
+              onChangeText={setCaption}
+              placeholder="Write a caption…"
+              placeholderTextColor="#737b8a"
+              multiline
+              maxLength={4000}
+              textAlignVertical="top"
+              style={styles.editCaption}
+            />
+            {post?.kind === "JOB" && (
+              <View style={styles.editJobFields}>
+                <TextInput value={details.company ?? ""} onChangeText={(value) => setJobDetail("company", value)} placeholder="Company" placeholderTextColor="#737b8a" style={styles.editInput} maxLength={100} />
+                <TextInput value={details.jobLocation ?? ""} onChangeText={(value) => setJobDetail("jobLocation", value)} placeholder="Location" placeholderTextColor="#737b8a" style={styles.editInput} maxLength={100} />
+                <TextInput value={details.jobType ?? ""} onChangeText={(value) => setJobDetail("jobType", value)} placeholder="Job type" placeholderTextColor="#737b8a" style={styles.editInput} maxLength={40} />
+                <TextInput value={details.salary ?? ""} onChangeText={(value) => setJobDetail("salary", value)} placeholder="Salary" placeholderTextColor="#737b8a" style={styles.editInput} maxLength={60} />
+                <TextInput value={details.applyUrl ?? ""} onChangeText={(value) => setJobDetail("applyUrl", value)} placeholder="Application URL" placeholderTextColor="#737b8a" style={styles.editInput} autoCapitalize="none" keyboardType="url" maxLength={240} />
+              </View>
+            )}
+            {!!error && <Text style={styles.errorText}>{error}</Text>}
+            <Pressable onPress={() => void save()} disabled={busy} style={[styles.editSave, busy && { opacity: 0.6 }]}>
+              {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.editSaveText}>Save changes</Text>}
+            </Pressable>
+          </ScrollView>
+        </KeyboardAvoidingView>
+      </View>
+    </Modal>
+  );
+}
+
+function BottomNavigation({
+  screen,
+  onScreen,
+  onCreate,
+}: {
+  screen: string;
+  onScreen: (screen: string) => void;
+  onCreate: () => void;
+}) {
+  const insets = useSafeAreaInsets();
+  const bottomInset = Math.max(insets.bottom, Platform.OS === "android" ? 6 : 0);
+  return (
+    <View style={[styles.bottomBar, { height: 58 + bottomInset, paddingBottom: bottomInset }]}>
+      {nav.map((item) => (
+        <Pressable
+          key={item.id}
+          onPress={() => (item.id === "create" ? onCreate() : onScreen(item.id))}
+          style={styles.navItem}
+        >
+          <View style={[styles.navIconWrap, (screen === item.id || (screen === "profile-settings" && item.id === "profile")) && styles.navIconActive, item.id === "create" && styles.navCreate]}>
+            <Ionicons name={item.icon} size={item.id === "create" ? 25 : 20} color={item.id === "create" ? "#fff" : (screen === item.id || (screen === "profile-settings" && item.id === "profile")) ? c.orange : c.muted} />
+          </View>
+          <Text style={[styles.navLabel, (screen === item.id || (screen === "profile-settings" && item.id === "profile")) && styles.navLabelActive]}>{item.label}</Text>
+        </Pressable>
+      ))}
+    </View>
+  );
+}
+
+function ToastMessage({ message, onDismiss }: { message: string; onDismiss: () => void }) {
+  const insets = useSafeAreaInsets();
+  const isError = /could not|failed|required|allow/i.test(message);
+  return (
+    <Pressable onPress={onDismiss} style={[styles.toast, { bottom: 66 + insets.bottom }]}>
+      <Ionicons name={isError ? "alert-circle" : "checkmark-circle"} color={isError ? "#ff9388" : c.mint} size={17} />
+      <Text style={styles.toastText}>{message}</Text>
+    </Pressable>
+  );
+}
+
 function PostCard({
   post,
+  currentUserId,
+  isVideoActive = false,
   onAction,
   onComment,
   onShare,
+  onManage,
 }: {
   post: Post;
+  currentUserId: string;
+  isVideoActive?: boolean;
   onAction: (post: Post, action: "like" | "bookmark") => void;
   onComment: (postId: string) => void;
   onShare: (post: Post) => void;
+  onManage: (post: Post) => void;
 }) {
   const badge = post.kind && post.kind !== "POST" ? post.kind.toLowerCase() : null;
   const mediaUri = resolveMediaUrl(post.mediaUrl);
@@ -854,6 +1206,12 @@ function PostCard({
           </View>
           <Text style={styles.handle}>@{post.author.username || "member"} <Text style={styles.dotSep}>·</Text> {relative(post.createdAt)}</Text>
         </View>
+        {post.edited && <Text style={styles.postEdited}>Edited</Text>}
+        {post.author.id === currentUserId && (
+          <Pressable onPress={() => onManage(post)} style={styles.iconButton} accessibilityLabel="Manage post">
+            <Ionicons name="ellipsis-horizontal" size={18} color={c.muted} />
+          </Pressable>
+        )}
       </View>
 
       {!!post.caption && <Text style={styles.postCaption}>{post.caption}</Text>}
@@ -879,8 +1237,8 @@ function PostCard({
         </View>
       )}
 
-      {mediaUri && post.mediaType === "IMAGE" && <Image source={{ uri: mediaUri }} resizeMode="cover" style={styles.postImage} />}
-      {mediaUri && post.mediaType === "VIDEO" && <VideoPlayer uri={mediaUri} height={290} lazy />}
+      {mediaUri && post.mediaType === "IMAGE" && <MediaImage uri={mediaUri} style={styles.postImage} />}
+      {mediaUri && post.mediaType === "VIDEO" && <VideoPlayer uri={mediaUri} height={290} lazy isActive={isVideoActive} />}
       {mediaUri && post.mediaType === "DOCUMENT" && (
         <Pressable onPress={() => openExternal(`${mediaUri}?download=1`)} style={styles.docCard}>
           <View style={styles.docIcon}><Ionicons name="document-text-outline" size={22} color={c.mint} /></View>
@@ -924,10 +1282,12 @@ function ExploreScreen({
   onQuery,
   users,
   posts,
+  currentUserId,
   loading,
   onAction,
   onComment,
   onShare,
+  onManage,
   onMessageUser,
   onViewProfile,
 }: {
@@ -935,64 +1295,91 @@ function ExploreScreen({
   onQuery: (value: string) => void;
   users: SearchUser[];
   posts: Post[];
+  currentUserId: string;
   loading: boolean;
   onAction: (post: Post, action: "like" | "bookmark") => void;
   onComment: (postId: string) => void;
   onShare: (post: Post) => void;
+  onManage: (post: Post) => void;
   onMessageUser: (person: SearchUser) => void;
   onViewProfile: (person: SearchUser) => void;
 }) {
+  const videos = useVisibleVideoId();
   return (
-    <ScrollView style={styles.secondaryScreen} contentContainerStyle={styles.secondaryContent} keyboardShouldPersistTaps="handled">
-      <Text style={styles.eyebrow}>FIND YOUR PEOPLE</Text>
-      <Text style={styles.screenTitle}>Explore Postrr</Text>
-      <View style={styles.searchBox}>
-        <Ionicons name="search-outline" size={18} color={c.muted} />
-        <TextInput value={query} onChangeText={onQuery} placeholder="People, ideas, jobs, topics…" placeholderTextColor="#737b8a" style={styles.searchInput} returnKeyType="search" />
-      </View>
-      {query.trim().length < 1 ? (
-        <View style={styles.emptyCard}>
-          <View style={styles.emptyIcon}><Ionicons name="compass-outline" color={c.orange} size={25} /></View>
-          <Text style={styles.emptyTitle}>Curiosity looks good on you</Text>
-          <Text style={styles.emptyCopy}>Search names, posts, jobs, or files — and message anyone directly.</Text>
-        </View>
-      ) : (
+    <FlatList
+      style={styles.secondaryScreen}
+      contentContainerStyle={styles.secondaryContent}
+      keyboardShouldPersistTaps="handled"
+      data={query.trim() ? posts : []}
+      keyExtractor={(item) => item.id}
+      viewabilityConfig={videos.viewabilityConfig}
+      onViewableItemsChanged={videos.onViewableItemsChanged}
+      renderItem={({ item }) => (
+        <PostCard
+          post={item}
+          currentUserId={currentUserId}
+          isVideoActive={videos.visibleVideoId === item.id}
+          onAction={onAction}
+          onComment={onComment}
+          onShare={onShare}
+          onManage={onManage}
+        />
+      )}
+      ListHeaderComponent={
         <>
-          {loading && <ActivityIndicator color={c.orange} style={{ marginVertical: 12 }} />}
-          {users.length > 0 && (
+          <Text style={styles.eyebrow}>FIND YOUR PEOPLE</Text>
+          <Text style={styles.screenTitle}>Explore Postrr</Text>
+          <View style={styles.searchBox}>
+            <Ionicons name="search-outline" size={18} color={c.muted} />
+            <TextInput value={query} onChangeText={onQuery} placeholder="People, ideas, jobs, topics…" placeholderTextColor="#737b8a" style={styles.searchInput} returnKeyType="search" />
+          </View>
+          {query.trim().length < 1 ? (
+            <View style={styles.emptyCard}>
+              <View style={styles.emptyIcon}><Ionicons name="compass-outline" color={c.orange} size={25} /></View>
+              <Text style={styles.emptyTitle}>Curiosity looks good on you</Text>
+              <Text style={styles.emptyCopy}>Search names, posts, jobs, or files — and message anyone directly.</Text>
+            </View>
+          ) : (
             <>
-              <Text style={styles.sectionEyebrow}>PEOPLE</Text>
-              {users.map((person) => (
-                <View key={person.id} style={styles.personRow}>
-                  <Pressable onPress={() => onViewProfile(person)}>
-                    <Avatar user={{ name: person.name, username: person.username, image: person.image }} size={41} />
-                  </Pressable>
-                  <Pressable onPress={() => onViewProfile(person)} style={{ flex: 1 }}>
-                    <Text style={styles.authorName}>{person.name || person.username}</Text>
-                    <Text style={styles.handle}>@{person.username}</Text>
-                  </Pressable>
-                  <Pressable onPress={() => onViewProfile(person)} style={styles.profileChip}>
-                    <Ionicons name="person-circle-outline" size={14} color={c.ink} />
-                    <Text style={styles.profileChipText}>Profile</Text>
-                  </Pressable>
-                  <Pressable onPress={() => onMessageUser(person)} style={styles.msgChip}>
-                    <Ionicons name="chatbubble-outline" size={14} color="#fff" />
-                    <Text style={styles.msgChipText}>Chat</Text>
-                  </Pressable>
-                </View>
-              ))}
+              {loading && <ActivityIndicator color={c.orange} style={{ marginVertical: 12 }} />}
+              {users.length > 0 && (
+                <>
+                  <Text style={styles.sectionEyebrow}>PEOPLE</Text>
+                  {users.map((person) => (
+                    <View key={person.id} style={styles.personRow}>
+                      <Pressable onPress={() => onViewProfile(person)}>
+                        <Avatar user={{ name: person.name, username: person.username, image: person.image }} size={41} />
+                      </Pressable>
+                      <Pressable onPress={() => onViewProfile(person)} style={{ flex: 1 }}>
+                        <Text style={styles.authorName}>{person.name || person.username}</Text>
+                        <Text style={styles.handle}>@{person.username}</Text>
+                      </Pressable>
+                      <Pressable onPress={() => onViewProfile(person)} style={styles.profileChip}>
+                        <Ionicons name="person-circle-outline" size={14} color={c.ink} />
+                        <Text style={styles.profileChipText}>Profile</Text>
+                      </Pressable>
+                      <Pressable onPress={() => onMessageUser(person)} style={styles.msgChip}>
+                        <Ionicons name="chatbubble-outline" size={14} color="#fff" />
+                        <Text style={styles.msgChipText}>Chat</Text>
+                      </Pressable>
+                    </View>
+                  ))}
+                </>
+              )}
             </>
           )}
-          {posts.map((post) => <PostCard key={post.id} post={post} onAction={onAction} onComment={onComment} onShare={onShare} />)}
-          {users.length === 0 && posts.length === 0 && (
-            <View style={styles.emptyCard}>
-              <Text style={styles.emptyTitle}>Nothing here yet</Text>
-              <Text style={styles.emptyCopy}>Try another name or phrase.</Text>
-            </View>
-          )}
         </>
-      )}
-    </ScrollView>
+      }
+      ListEmptyComponent={
+        query.trim().length > 0 && !loading && users.length === 0 && posts.length === 0 ? (
+          <View style={styles.emptyCard}>
+            <Text style={styles.emptyTitle}>Nothing here yet</Text>
+            <Text style={styles.emptyCopy}>Try another name or phrase.</Text>
+          </View>
+        ) : null
+      }
+      showsVerticalScrollIndicator={false}
+    />
   );
 }
 
@@ -1032,21 +1419,38 @@ function AlertsScreen({ items, loading }: { items: NotificationItem[]; loading: 
 function SavedScreen({
   posts,
   loading,
+  currentUserId,
   onAction,
   onComment,
   onShare,
+  onManage,
 }: {
   posts: Post[];
   loading: boolean;
+  currentUserId: string;
   onAction: (post: Post, action: "like" | "bookmark") => void;
   onComment: (postId: string) => void;
   onShare: (post: Post) => void;
+  onManage: (post: Post) => void;
 }) {
+  const videos = useVisibleVideoId();
   return (
     <FlatList
       data={posts}
       keyExtractor={(item) => item.id}
-      renderItem={({ item }) => <PostCard post={item} onAction={onAction} onComment={onComment} onShare={onShare} />}
+      viewabilityConfig={videos.viewabilityConfig}
+      onViewableItemsChanged={videos.onViewableItemsChanged}
+      renderItem={({ item }) => (
+        <PostCard
+          post={item}
+          currentUserId={currentUserId}
+          isVideoActive={videos.visibleVideoId === item.id}
+          onAction={onAction}
+          onComment={onComment}
+          onShare={onShare}
+          onManage={onManage}
+        />
+      )}
       contentContainerStyle={styles.secondaryContent}
       ListHeaderComponent={
         <>
@@ -1109,6 +1513,7 @@ const styles = StyleSheet.create({
   nameRow: { flexDirection: "row", alignItems: "center", gap: 7 },
   authorName: { color: c.ink, fontWeight: "700", fontSize: 13, maxWidth: 170 },
   handle: { color: c.muted, fontSize: 10, marginTop: 3 },
+  postEdited: { color: c.muted, fontSize: 9, marginRight: 2 },
   dotSep: { color: "#596171" },
   kindBadge: { backgroundColor: "rgba(155,119,245,.13)", paddingHorizontal: 7, paddingVertical: 3, borderRadius: 99 },
   kindText: { color: "#c3aaff", fontSize: 8, textTransform: "capitalize", fontWeight: "700" },
@@ -1145,8 +1550,8 @@ const styles = StyleSheet.create({
   emptyButtonText: { color: "white", fontWeight: "700", fontSize: 11 },
   errorCard: { flexDirection: "row", alignItems: "center", gap: 9, padding: 13, backgroundColor: "rgba(255,100,46,.08)", borderColor: "rgba(255,100,46,.2)", borderWidth: 1, borderRadius: 14, marginBottom: 12 },
   errorCardText: { color: "#ffc1b7", fontSize: 11, flex: 1 },
-  bottomBar: { height: 67, borderTopWidth: 1, borderColor: c.line, backgroundColor: "rgba(14,15,22,.98)", flexDirection: "row", justifyContent: "space-around", alignItems: "center", paddingBottom: Platform.OS === "ios" ? 3 : 2 },
-  navItem: { width: 62, alignItems: "center", gap: 2 },
+  bottomBar: { height: 58, borderTopWidth: 1, borderColor: c.line, backgroundColor: "rgba(14,15,22,.98)", flexDirection: "row", justifyContent: "space-around", alignItems: "center" },
+  navItem: { width: 62, height: 54, alignItems: "center", justifyContent: "center", gap: 2 },
   navIconWrap: { width: 37, height: 30, alignItems: "center", justifyContent: "center", borderRadius: 11 },
   navIconActive: { backgroundColor: "rgba(255,100,46,.12)" },
   navCreate: { width: 39, height: 36, borderRadius: 13, backgroundColor: c.orange, marginTop: -14, shadowColor: c.orange, shadowOpacity: 0.28, shadowRadius: 11, elevation: 6 },
@@ -1181,13 +1586,31 @@ const styles = StyleSheet.create({
   alertRow: { minHeight: 70, backgroundColor: c.surface, borderRadius: 16, borderWidth: 1, borderColor: c.line, padding: 12, flexDirection: "row", alignItems: "center", gap: 10, marginBottom: 8 },
   alertTitle: { color: c.ink, fontSize: 11, lineHeight: 17 },
   alertUnread: { width: 7, height: 7, borderRadius: 4, backgroundColor: c.orange },
-  toast: { position: "absolute", bottom: 77, left: 17, right: 17, flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "#20232b", borderColor: c.line, borderWidth: 1, borderRadius: 14, padding: 13 },
+  toast: { position: "absolute", bottom: 90, left: 17, right: 17, flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "#20232b", borderColor: c.line, borderWidth: 1, borderRadius: 14, padding: 13 },
   toastText: { color: c.ink, fontSize: 12, flex: 1 },
   storyOverlay: { flex: 1, backgroundColor: "#06060b", paddingHorizontal: 16 },
+  storyProgressRail: { flexDirection: "row", gap: 4, paddingTop: 7 },
+  storyProgressTrack: { flex: 1, height: 3, borderRadius: 2, backgroundColor: "rgba(255,255,255,.24)", overflow: "hidden" },
+  storyProgressFill: { height: 3, borderRadius: 2, backgroundColor: "#fff" },
   storyHeader: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 12 },
   storyStage: { flex: 1, justifyContent: "center", alignItems: "center", gap: 16 },
   storyMedia: { width: "100%", height: "72%", borderRadius: 18 },
   storyCaption: { color: c.ink, fontSize: 15, textAlign: "center", paddingHorizontal: 12 },
+  storyTapZone: { position: "absolute", top: 0, bottom: 0, width: "22%" },
+  storyTapLeft: { left: 0 },
+  storyTapRight: { right: 0 },
+  storyActions: { minHeight: 58, flexDirection: "row", alignItems: "center", gap: 22, borderTopWidth: 1, borderTopColor: "rgba(255,255,255,.12)", paddingHorizontal: 5 },
+  storyAction: { minHeight: 46, flexDirection: "row", alignItems: "center", gap: 6 },
+  storyActionText: { color: "#fff", fontSize: 11, fontWeight: "700" },
+  editBackdrop: { flex: 1, justifyContent: "flex-end", backgroundColor: "rgba(0,0,0,.72)" },
+  editSheet: { maxHeight: "88%", paddingHorizontal: 20, paddingTop: 18, paddingBottom: 24, borderTopLeftRadius: 24, borderTopRightRadius: 24, backgroundColor: c.bg },
+  editHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 14 },
+  editTitle: { color: c.ink, fontSize: 18, fontWeight: "800" },
+  editCaption: { minHeight: 130, padding: 13, borderRadius: 14, borderWidth: 1, borderColor: c.line, color: c.ink, backgroundColor: c.surface, fontSize: 14, lineHeight: 20, textAlignVertical: "top" },
+  editJobFields: { gap: 9, marginTop: 12 },
+  editInput: { paddingHorizontal: 12, paddingVertical: 10, borderRadius: 12, borderWidth: 1, borderColor: c.line, color: c.ink, backgroundColor: c.surface, fontSize: 13 },
+  editSave: { minHeight: 46, alignItems: "center", justifyContent: "center", borderRadius: 13, backgroundColor: c.orange, marginTop: 16 },
+  editSaveText: { color: "#fff", fontSize: 13, fontWeight: "800" },
   loginWrap: { flex: 1, paddingHorizontal: 28, paddingTop: 68, paddingBottom: 24 },
   loginLogo: { width: 72, height: 72, borderRadius: 20 },
   brand: { color: c.ink, fontSize: 31, fontWeight: "900", letterSpacing: -1.5, marginTop: 14 },

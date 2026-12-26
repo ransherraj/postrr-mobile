@@ -7,6 +7,7 @@ import {
   Platform,
   Pressable,
   RefreshControl,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -276,6 +277,22 @@ export function ChatScreen({
     }
   };
 
+  const toggleMessageLike = async (message: ChatMessage) => {
+    if (!active || message.id.startsWith("m_")) return;
+    try {
+      const result = await api<{ liked: boolean; likeCount: number }>(
+        `/api/conversations/${active.id}/messages/${message.id}/like`,
+        token,
+        { method: "POST" },
+      );
+      setMessages((current) => current.map((item) =>
+        item.id === message.id ? { ...item, liked: result.liked, likeCount: result.likeCount } : item,
+      ));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not react to message");
+    }
+  };
+
   if (active) {
     const peer = active.type === "DIRECT" ? active.members.find((m) => m.id !== user.id) : null;
     const title = active.type === "GROUP" ? active.title || "Group chat" : peer?.name || peer?.username || "Chat";
@@ -310,7 +327,28 @@ export function ChatScreen({
                     <Text style={styles.senderName}>{item.sender?.name || item.sender?.username || "Group member"}</Text>
                   )}
                   <Text style={[styles.bubbleText, mine && styles.bubbleTextMine, encrypted && { fontStyle: "italic", opacity: 0.75 }]}>{text}</Text>
-                  <Text style={[styles.bubbleTime, mine && { color: "rgba(255,255,255,0.75)" }]}>{relative(item.createdAt)}</Text>
+                  <View style={styles.bubbleFooter}>
+                    <Text style={[styles.bubbleTime, mine && { color: "rgba(255,255,255,0.75)" }]}>{relative(item.createdAt)}</Text>
+                    <View style={styles.messageActions}>
+                      <Pressable
+                        accessibilityLabel={item.liked ? "Unlike message" : "Like message"}
+                        disabled={item.id.startsWith("m_")}
+                        onPress={() => void toggleMessageLike(item)}
+                        style={styles.messageAction}
+                      >
+                        <Ionicons name={item.liked ? "heart" : "heart-outline"} size={14} color={item.liked ? c.orange : mine ? "#fff" : c.muted} />
+                        {!!item.likeCount && <Text style={[styles.messageLikeCount, mine && styles.messageLikeCountMine]}>{item.likeCount}</Text>}
+                      </Pressable>
+                      <Pressable
+                        accessibilityLabel="Share message"
+                        disabled={encrypted}
+                        onPress={() => void Share.share({ message: text }).catch((e) => setError(e instanceof Error ? e.message : "Could not share message"))}
+                        style={[styles.messageAction, encrypted && { opacity: 0.4 }]}
+                      >
+                        <Ionicons name="paper-plane-outline" size={13} color={mine ? "#fff" : c.muted} />
+                      </Pressable>
+                    </View>
+                  </View>
                 </View>
               </View>
             );
@@ -571,7 +609,12 @@ const styles = StyleSheet.create({
   senderName: { color: c.mint, fontSize: 9, fontWeight: "700", marginBottom: 4 },
   bubbleTextMine: { color: "#fff" },
   bubbleTime: { color: c.muted, fontSize: 9, marginTop: 3, alignSelf: "flex-end" },
-  composerBar: { flexDirection: "row", alignItems: "flex-end", gap: 8, paddingHorizontal: 12, paddingVertical: 10, borderTopWidth: 1, borderTopColor: c.line, backgroundColor: c.surface },
+  bubbleFooter: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 14, marginTop: 4 },
+  messageActions: { flexDirection: "row", alignItems: "center", gap: 12 },
+  messageAction: { minWidth: 20, minHeight: 22, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 3 },
+  messageLikeCount: { color: c.muted, fontSize: 9, fontWeight: "700" },
+  messageLikeCountMine: { color: "rgba(255,255,255,0.8)" },
+  composerBar: { flexDirection: "row", alignItems: "flex-end", gap: 8, paddingHorizontal: 12, paddingTop: 10, paddingBottom: 14, marginBottom: 5, borderTopWidth: 1, borderTopColor: c.line, backgroundColor: c.surface },
   msgInput: { flex: 1, maxHeight: 110, backgroundColor: c.surface2, borderRadius: 20, borderWidth: 1, borderColor: c.line, color: c.ink, paddingHorizontal: 15, paddingVertical: 10, fontSize: 14 },
   sendBtn: { width: 42, height: 42, borderRadius: 21, backgroundColor: c.orange, alignItems: "center", justifyContent: "center" },
 });
