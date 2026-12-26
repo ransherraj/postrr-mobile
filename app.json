@@ -4,12 +4,16 @@
     "slug": "postrr",
     "scheme": [
       "postrr",
-      "com.postrr.app"
+      "com.postrr.app",
+      "com.googleusercontent.apps.773298685984-knilr6806gub5pds8828o5jprh63u01i"
     ],
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
+    "icon": "./assets/icon.png",
     "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
       "backgroundColor": "#09090f"
     },
     "ios": {
@@ -19,6 +23,7 @@
     "android": {
       "package": "com.postrr.app",
       "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#09090f"
       }
     },
@@ -26,7 +31,15 @@
       "expo-dev-client",
       "expo-secure-store",
       "expo-web-browser",
-      "expo-font"
+      "expo-font",
+      "expo-video",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Postrr to access your photos and videos for posts, reels, and stories.",
+          "cameraPermission": "Allow Postrr to use your camera for photos and stories."
+        }
+      ]
     ]
   }
 }
