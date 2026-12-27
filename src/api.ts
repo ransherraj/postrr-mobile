@@ -50,6 +50,8 @@ export type PostDetails = {
   jobType?: string;
   salary?: string;
   applyUrl?: string;
+  occasion?: string;
+  occasionDate?: string;
 };
 
 export type Post = {
@@ -62,6 +64,8 @@ export type Post = {
   mediaSize?: number | null;
   fileName?: string | null;
   createdAt: string;
+  scheduledAt?: string | null;
+  status?: "PUBLISHED" | "SCHEDULED" | "HIDDEN" | "DELETED";
   author: { id?: string; name: string | null; username: string | null; image: string | null };
   likeCount: number;
   commentCount: number;
@@ -117,6 +121,7 @@ export type ConversationSummary = {
   lastMessage: { id: string; createdAt: string; body: string } | null;
   unread: number;
   updatedAt: string;
+  isArchived?: boolean;
 };
 
 export type ChatMessage = {

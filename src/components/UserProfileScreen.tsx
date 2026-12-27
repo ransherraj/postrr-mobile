@@ -55,6 +55,14 @@ function ProfileAvatar({ person, size = 76 }: { person: SearchUser; size?: numbe
   );
 }
 
+function relative(date: string) {
+  const mins = Math.max(0, Math.floor((Date.now() - new Date(date).getTime()) / 60000));
+  if (mins < 1) return "now";
+  if (mins < 60) return `${mins}m`;
+  if (mins < 1440) return `${Math.floor(mins / 60)}h`;
+  return `${Math.floor(mins / 1440)}d`;
+}
+
 export function UserProfileScreen({
   token,
   username,
@@ -65,6 +73,7 @@ export function UserProfileScreen({
   onSharePost,
   onComment,
   onManagePost,
+  onViewProfile,
 }: {
   token: string;
   username: string;
@@ -74,6 +83,7 @@ export function UserProfileScreen({
   onSharePost: (post: Post) => void;
   onComment: (postId: string) => void;
   onManagePost: (post: Post) => void;
+  onViewProfile: (person: SearchUser) => void;
   onPostAction: (post: Post, action: "like" | "bookmark") => Promise<{ liked?: boolean; bookmarked?: boolean } | undefined>;
 }) {
   const [profile, setProfile] = useState<ProfilePayload | null>(null);
@@ -275,7 +285,7 @@ export function UserProfileScreen({
           ) : profile.posts.map((post) => (
             <View key={post.id} style={styles.postCard}>
               {!!post.caption && <Text style={styles.postCaption}>{post.caption}</Text>}
-              <Text style={styles.postMeta}>{post.likeCount} likes · {post.commentCount} comments</Text>
+              <Text style={styles.postMeta}>{relative(post.createdAt)} · {post.likeCount} likes · {post.commentCount} comments</Text>
               <View style={styles.postActions}>
                 <Pressable onPress={() => void togglePostLike(post)} style={styles.postAction}>
                   <Ionicons name={post.liked ? "heart" : "heart-outline"} color={post.liked ? c.orange : c.muted} size={18} />
@@ -288,11 +298,13 @@ export function UserProfileScreen({
                 <Pressable onPress={() => onSharePost(post)} style={styles.postAction}>
                   <Ionicons name="paper-plane-outline" color={c.muted} size={17} />
                 </Pressable>
-                {profile.viewer.isSelf && post.author.id === currentUserId && (
-                  <Pressable onPress={() => onManagePost(post)} style={styles.postAction}>
-                    <Ionicons name="ellipsis-horizontal" color={c.muted} size={18} />
-                  </Pressable>
-                )}
+                <Pressable
+                  onPress={() => onManagePost(post)}
+                  style={styles.postAction}
+                  accessibilityLabel={post.author.id === currentUserId ? "Manage post" : "Post options"}
+                >
+                  <Ionicons name="ellipsis-horizontal" color={c.muted} size={18} />
+                </Pressable>
               </View>
             </View>
           ))}
@@ -315,13 +327,21 @@ export function UserProfileScreen({
             )}
             <ScrollView>
               {connections.map((connection) => (
-                <View key={connection.id} style={styles.connectionRow}>
+                <Pressable
+                  key={connection.id}
+                  onPress={() => {
+                    setConnectionType(null);
+                    onViewProfile(connection);
+                  }}
+                  style={styles.connectionRow}
+                  disabled={!connection.username}
+                >
                   <ProfileAvatar person={connection} size={40} />
                   <View style={{ flex: 1 }}>
                     <Text style={styles.connectionName}>{connection.name || connection.username}</Text>
                     <Text style={styles.handle}>@{connection.username || "member"}</Text>
                   </View>
-                </View>
+                </Pressable>
               ))}
             </ScrollView>
           </View>

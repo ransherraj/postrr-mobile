@@ -52,11 +52,17 @@ export function CreateScreen({
   const [kind, setKind] = useState<PostKind>(initialKind);
   const [caption, setCaption] = useState("");
   const [file, setFile] = useState<PickedFile | null>(null);
+  const [imageFilter, setImageFilter] = useState<"none" | "warm" | "mono" | "cool" | "vintage">("none");
   const [company, setCompany] = useState("");
   const [jobLocation, setJobLocation] = useState("");
   const [jobType, setJobType] = useState("");
   const [salary, setSalary] = useState("");
   const [applyUrl, setApplyUrl] = useState("");
+  const [occasion, setOccasion] = useState("");
+  const [occasionDate, setOccasionDate] = useState("");
+  const [scheduleEnabled, setScheduleEnabled] = useState(false);
+  const [scheduleDate, setScheduleDate] = useState("");
+  const [scheduleTime, setScheduleTime] = useState("");
   const [progress, setProgress] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -92,6 +98,7 @@ export function CreateScreen({
       size,
       kind: isVideo ? "VIDEO" : "IMAGE",
     });
+    setImageFilter("none");
   };
 
   const pickDocument = async () => {
@@ -151,6 +158,38 @@ export function CreateScreen({
       setError("Apply URL must start with http:// or https://");
       return;
     }
+    if (occasionDate.trim()) {
+      const date = new Date(`${occasionDate.trim()}T00:00:00.000Z`);
+      if (
+        !/^\d{4}-\d{2}-\d{2}$/.test(occasionDate.trim()) ||
+        Number.isNaN(date.getTime()) ||
+        date.toISOString().slice(0, 10) !== occasionDate.trim()
+      ) {
+        setError("Enter the occasion date as YYYY-MM-DD.");
+        return;
+      }
+    }
+    let scheduledAt: string | undefined;
+    if (scheduleEnabled) {
+      const localDateTime = new Date(`${scheduleDate.trim()}T${scheduleTime.trim()}:00`);
+      const [year, month, day] = scheduleDate.trim().split("-").map(Number);
+      const [hour, minute] = scheduleTime.trim().split(":").map(Number);
+      if (
+        !/^\d{4}-\d{2}-\d{2}$/.test(scheduleDate.trim()) ||
+        !/^\d{2}:\d{2}$/.test(scheduleTime.trim()) ||
+        Number.isNaN(localDateTime.getTime()) ||
+        localDateTime.getFullYear() !== year ||
+        localDateTime.getMonth() !== month - 1 ||
+        localDateTime.getDate() !== day ||
+        localDateTime.getHours() !== hour ||
+        localDateTime.getMinutes() !== minute ||
+        localDateTime.getTime() <= Date.now()
+      ) {
+        setError("Choose a future date and time in your device’s local timezone.");
+        return;
+      }
+      scheduledAt = localDateTime.toISOString();
+    }
 
     setBusy(true);
     setError("");
@@ -159,10 +198,16 @@ export function CreateScreen({
       if (file) {
         setProgress(0.05);
         const uploaded = await uploadMedia(token, file, kind === "FILE" || file.kind === "DOCUMENT", setProgress);
+        if (file.kind === "IMAGE" && imageFilter !== "none") {
+          await api("/api/uploads/filter", token, {
+            method: "POST",
+            body: JSON.stringify({ uploadId: uploaded.uploadId, filter: imageFilter }),
+          });
+        }
         uploadId = uploaded.uploadId;
       }
-      const details: PostDetails | undefined =
-        kind === "JOB"
+      const details: PostDetails = {
+        ...(kind === "JOB"
           ? {
               ...(company.trim() ? { company: company.trim() } : {}),
               ...(jobLocation.trim() ? { jobLocation: jobLocation.trim() } : {}),
@@ -170,23 +215,33 @@ export function CreateScreen({
               ...(salary.trim() ? { salary: salary.trim() } : {}),
               ...(applyUrl.trim() ? { applyUrl: applyUrl.trim() } : {}),
             }
-          : undefined;
+          : {}),
+        ...(occasion.trim() ? { occasion: occasion.trim() } : {}),
+        ...(occasionDate.trim() ? { occasionDate: occasionDate.trim() } : {}),
+      };
       const created = await api<Post>("/api/posts", token, {
         method: "POST",
         body: JSON.stringify({
           kind,
           caption: cleanCaption,
           ...(uploadId ? { uploadId } : {}),
-          ...(details && Object.keys(details).length ? { details } : {}),
+          ...(Object.keys(details).length ? { details } : {}),
+          ...(scheduledAt ? { scheduledAt } : {}),
         }),
       });
       setCaption("");
       setFile(null);
+      setImageFilter("none");
       setCompany("");
       setJobLocation("");
       setJobType("");
       setSalary("");
       setApplyUrl("");
+      setOccasion("");
+      setOccasionDate("");
+      setScheduleEnabled(false);
+      setScheduleDate("");
+      setScheduleTime("");
       setProgress(null);
       onPublished(created);
     } catch (e) {
@@ -245,17 +300,52 @@ export function CreateScreen({
               <TextInput value={applyUrl} onChangeText={setApplyUrl} placeholder="Apply URL (https://…)" placeholderTextColor="#737b8a" autoCapitalize="none" style={styles.fieldInput} />
             </View>
           )}
+          <View style={styles.occasionFields}>
+            <TextInput
+              value={occasion}
+              onChangeText={setOccasion}
+              placeholder="Celebration or occasion (optional)"
+              placeholderTextColor="#737b8a"
+              style={styles.fieldInput}
+              maxLength={80}
+            />
+            <TextInput
+              value={occasionDate}
+              onChangeText={setOccasionDate}
+              placeholder="Occasion date (YYYY-MM-DD)"
+              placeholderTextColor="#737b8a"
+              style={styles.fieldInput}
+              maxLength={10}
+              keyboardType="numbers-and-punctuation"
+            />
+          </View>
 
           {file && (
             <View style={styles.previewWrap}>
               <View style={styles.previewHead}>
                 <Text numberOfLines={1} style={styles.previewName}>{file.name}</Text>
                 <Text style={styles.previewSize}>{formatBytes(file.size)}</Text>
-                <Pressable onPress={() => setFile(null)}>
+                <Pressable onPress={() => { setFile(null); setImageFilter("none"); }}>
                   <Ionicons name="close-circle" size={20} color="#ff847a" />
                 </Pressable>
               </View>
-              {file.kind === "IMAGE" && <Image source={{ uri: file.uri }} style={styles.previewImg} resizeMode="cover" />}
+              {file.kind === "IMAGE" && (
+                <View>
+                  <Image source={{ uri: file.uri }} style={styles.previewImg} resizeMode="cover" />
+                  {imageFilter !== "none" && (
+                    <View
+                      pointerEvents="none"
+                      style={[
+                        styles.filterOverlay,
+                        imageFilter === "warm" ? styles.warmOverlay
+                          : imageFilter === "cool" ? styles.coolOverlay
+                          : imageFilter === "vintage" ? styles.vintageOverlay
+                          : styles.monoOverlay,
+                      ]}
+                    />
+                  )}
+                </View>
+              )}
               {file.kind === "VIDEO" && <VideoPlayer uri={file.uri} height={220} />}
               {file.kind === "DOCUMENT" && (
                 <View style={styles.docPreview}>
@@ -266,6 +356,28 @@ export function CreateScreen({
                   </View>
                 </View>
               )}
+            </View>
+          )}
+          {file?.kind === "IMAGE" && (
+            <View style={styles.filtersWrap}>
+              <Text style={styles.filtersLabel}>PHOTO FILTER</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterChoices}>
+                {([
+                  ["none", "Original"],
+                  ["warm", "Warm"],
+                  ["mono", "Mono"],
+                  ["cool", "Cool"],
+                  ["vintage", "Vintage"],
+                ] as const).map(([value, label]) => (
+                  <Pressable
+                    key={value}
+                    onPress={() => setImageFilter(value)}
+                    style={[styles.filterChoice, imageFilter === value && styles.filterChoiceSelected]}
+                  >
+                    <Text style={[styles.filterChoiceText, imageFilter === value && styles.filterChoiceTextSelected]}>{label}</Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
             </View>
           )}
 
@@ -296,6 +408,36 @@ export function CreateScreen({
             )}
           </View>
 
+          <View style={styles.scheduleWrap}>
+            <Pressable onPress={() => setScheduleEnabled((value) => !value)} style={styles.scheduleToggle}>
+              <Ionicons name={scheduleEnabled ? "checkbox" : "square-outline"} size={18} color={scheduleEnabled ? c.mint : c.muted} />
+              <Text style={styles.scheduleToggleText}>Schedule publication</Text>
+            </Pressable>
+            {scheduleEnabled && (
+              <>
+                <TextInput
+                  value={scheduleDate}
+                  onChangeText={setScheduleDate}
+                  placeholder="Publish date (YYYY-MM-DD)"
+                  placeholderTextColor="#737b8a"
+                  style={styles.fieldInput}
+                  maxLength={10}
+                  keyboardType="numbers-and-punctuation"
+                />
+                <TextInput
+                  value={scheduleTime}
+                  onChangeText={setScheduleTime}
+                  placeholder="Publish time (HH:MM, 24-hour)"
+                  placeholderTextColor="#737b8a"
+                  style={styles.fieldInput}
+                  maxLength={5}
+                  keyboardType="numbers-and-punctuation"
+                />
+                <Text style={styles.scheduleHint}>Uses your device’s local timezone.</Text>
+              </>
+            )}
+          </View>
+
           {progress !== null && (
             <View style={styles.progressWrap}>
               <View style={[styles.progressBar, { width: `${Math.round(progress * 100)}%` }]} />
@@ -312,7 +454,7 @@ export function CreateScreen({
                 <ActivityIndicator color="#fff" size="small" />
               ) : (
                 <>
-                  <Text style={styles.publishText}>Publish {kind === "POST" ? "" : kind.toLowerCase()}</Text>
+                  <Text style={styles.publishText}>{scheduleEnabled ? "Schedule" : "Publish"} {kind === "POST" ? "" : kind.toLowerCase()}</Text>
                   <Ionicons name="arrow-up" size={16} color="#fff" />
                 </>
               )}
@@ -336,12 +478,29 @@ const styles = StyleSheet.create({
   card: { backgroundColor: c.surface, borderRadius: 21, borderWidth: 1, borderColor: c.line, padding: 16 },
   input: { minHeight: 110, color: c.ink, fontSize: 15, lineHeight: 22 },
   jobFields: { gap: 8, marginTop: 10 },
+  occasionFields: { gap: 8, marginTop: 10 },
+  scheduleWrap: { gap: 8, marginTop: 13, paddingTop: 12, borderTopWidth: 1, borderTopColor: c.line },
+  scheduleToggle: { minHeight: 36, flexDirection: "row", alignItems: "center", gap: 8 },
+  scheduleToggleText: { color: c.ink, fontSize: 12, fontWeight: "600" },
+  scheduleHint: { color: c.muted, fontSize: 10 },
   fieldInput: { backgroundColor: c.surface2, borderRadius: 12, borderWidth: 1, borderColor: c.line, color: c.ink, paddingHorizontal: 12, paddingVertical: 10, fontSize: 13 },
   previewWrap: { marginTop: 12, backgroundColor: c.surface2, borderRadius: 14, padding: 10, borderWidth: 1, borderColor: c.line },
   previewHead: { flexDirection: "row", alignItems: "center", gap: 8 },
   previewName: { flex: 1, color: c.ink, fontSize: 12, fontWeight: "600" },
   previewSize: { color: c.muted, fontSize: 10 },
   previewImg: { width: "100%", height: 220, borderRadius: 12, marginTop: 9, backgroundColor: "#111" },
+  filterOverlay: { ...StyleSheet.absoluteFill, marginTop: 9, borderRadius: 12 },
+  warmOverlay: { backgroundColor: "rgba(255,164,83,.20)" },
+  monoOverlay: { backgroundColor: "rgba(80,80,80,.35)" },
+  coolOverlay: { backgroundColor: "rgba(95,168,255,.20)" },
+  vintageOverlay: { backgroundColor: "rgba(171,124,61,.27)" },
+  filtersWrap: { marginTop: 11, marginBottom: 4 },
+  filtersLabel: { color: c.mint, fontSize: 9, letterSpacing: 1.6, fontWeight: "800", marginBottom: 8 },
+  filterChoices: { gap: 8, paddingBottom: 3 },
+  filterChoice: { paddingHorizontal: 13, paddingVertical: 8, borderRadius: 18, borderWidth: 1, borderColor: c.line, backgroundColor: c.surface },
+  filterChoiceSelected: { borderColor: c.mint, backgroundColor: "rgba(71,221,176,.12)" },
+  filterChoiceText: { color: c.muted, fontSize: 11, fontWeight: "600" },
+  filterChoiceTextSelected: { color: c.mint },
   docPreview: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 8, padding: 10, borderRadius: 10, backgroundColor: c.surface },
   docName: { color: c.ink, fontSize: 13, fontWeight: "700" },
   docMeta: { color: c.muted, fontSize: 10, marginTop: 2 },

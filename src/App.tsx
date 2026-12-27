@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Animated,
   Alert,
@@ -72,10 +72,34 @@ const tabParam: Record<(typeof tabs)[number], string> = {
 type FeedPayload = { items: Post[]; nextCursor: string | null };
 type StoryPayload = { items: Post[] };
 type StoryGroup = { id: string; author: Post["author"]; stories: Post[] };
-type NotificationItem = { id: string; type: string; createdAt: string; readAt: string | null; actor?: SearchUser | null };
+type NotificationItem = { id: string; type: string; entityId?: string | null; createdAt: string; readAt: string | null; actor?: SearchUser | null };
 
 function initials(value?: string | null) {
   return value?.trim().split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "P";
+}
+
+function renderMentions(text: string, onViewProfile: (person: SearchUser) => void): ReactNode[] {
+  const parts: ReactNode[] = [];
+  const mention = /@([a-zA-Z0-9_]{3,24})/g;
+  let cursor = 0;
+  for (const match of text.matchAll(mention)) {
+    const index = match.index ?? cursor;
+    const username = match[1];
+    if (!username) continue;
+    if (index > cursor) parts.push(text.slice(cursor, index));
+    parts.push(
+      <Text
+        key={`mention-${index}`}
+        style={{ color: c.mint }}
+        onPress={() => onViewProfile({ id: username, name: null, username, image: null })}
+      >
+        {match[0]}
+      </Text>,
+    );
+    cursor = index + match[0].length;
+  }
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return parts;
 }
 
 function Avatar({ user, size = 42, ring = false }: { user: { name?: string | null; username?: string | null; image?: string | null }; size?: number; ring?: boolean }) {
@@ -238,10 +262,15 @@ export default function App() {
   const [stories, setStories] = useState<Post[]>([]);
   const [activeStory, setActiveStory] = useState<Post | null>(null);
   const [editingPost, setEditingPost] = useState<Post | null>(null);
+  const [hideReasonPost, setHideReasonPost] = useState<Post | null>(null);
   const [commentPostId, setCommentPostId] = useState<string | null>(null);
   const [chatPeer, setChatPeer] = useState<SearchUser | null>(null);
+  const [pendingConversationId, setPendingConversationId] = useState<string | null>(null);
   const [profileUsername, setProfileUsername] = useState<string | null>(null);
   const [profileReturnScreen, setProfileReturnScreen] = useState("explore");
+  const [focusedPost, setFocusedPost] = useState<Post | null>(null);
+  const [focusedPostLoading, setFocusedPostLoading] = useState(false);
+  const [focusedPostError, setFocusedPostError] = useState("");
   const [pushToken, setPushToken] = useState<string | null>(null);
   const [pushSetupError, setPushSetupError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -258,6 +287,8 @@ export default function App() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [savedPosts, setSavedPosts] = useState<Post[]>([]);
   const [savedLoading, setSavedLoading] = useState(false);
+  const [scheduledPosts, setScheduledPosts] = useState<Post[]>([]);
+  const [scheduledLoading, setScheduledLoading] = useState(false);
   const tab = tabParam[selectedTab];
   const feedVideos = useVisibleVideoId();
   const closeStory = useCallback(() => setActiveStory(null), []);
@@ -326,9 +357,39 @@ export default function App() {
     setPushToken(fcmToken);
     setPushSetupError(null);
   }, [token, user?.onboardingComplete]);
-  const openPushDestination = useCallback((type?: string) => {
-    setScreen(type === "MESSAGE" ? "chat" : "alerts");
-  }, []);
+  const openPushDestination = useCallback((type?: string, entityId?: string) => {
+    if (type === "MESSAGE") {
+      setPendingConversationId(entityId || null);
+      setScreen("chat");
+      return;
+    }
+    if (token && entityId && ["LIKE", "COMMENT", "MENTION", "POST"].includes(type || "")) {
+      setFocusedPost(null);
+      setFocusedPostLoading(true);
+      setFocusedPostError("");
+      setScreen("post-detail");
+      void api<Post>(`/api/posts/${encodeURIComponent(entityId)}`, token)
+        .then((post) => {
+          if (post.kind === "STORY") {
+            setActiveStory(post);
+            setScreen("home");
+          } else {
+            setFocusedPost(post);
+          }
+        })
+        .catch((e: unknown) => setFocusedPostError(e instanceof Error ? e.message : "Could not open this post"))
+        .finally(() => setFocusedPostLoading(false));
+      return;
+    }
+    setScreen("alerts");
+  }, [token]);
+
+  const openUserProfile = useCallback((person: SearchUser) => {
+    if (!person.username) return;
+    setProfileUsername(person.username);
+    setProfileReturnScreen(screen);
+    setScreen("user-profile");
+  }, [screen]);
 
   useEffect(() => {
     if (!toast) return;
@@ -396,13 +457,19 @@ export default function App() {
       }
     });
     const unsubscribeOpened = onNotificationOpenedApp(getMessaging(), (remoteMessage) => {
-      const notificationType = remoteMessage.data?.type;
-      openPushDestination(typeof notificationType === "string" ? notificationType : undefined);
+      const { type, entityId } = remoteMessage.data || {};
+      openPushDestination(
+        typeof type === "string" ? type : undefined,
+        typeof entityId === "string" ? entityId : undefined,
+      );
     });
     const unsubscribeNotifee = notifee.onForegroundEvent(({ type, detail }) => {
       if (type === EventType.PRESS) {
-        const notificationType = detail.notification?.data?.type;
-        openPushDestination(typeof notificationType === "string" ? notificationType : undefined);
+        const data = detail.notification?.data;
+        openPushDestination(
+          typeof data?.type === "string" ? data.type : undefined,
+          typeof data?.entityId === "string" ? data.entityId : undefined,
+        );
       }
     });
     const unsubscribeTokenRefresh = onTokenRefresh(getMessaging(), (fcmToken) => {
@@ -429,14 +496,24 @@ export default function App() {
     });
     void getInitialNotification(getMessaging())
       .then((remoteMessage) => {
-        const notificationType = remoteMessage?.data?.type;
-        if (typeof notificationType === "string") openPushDestination(notificationType);
+        if (remoteMessage) {
+          const data = remoteMessage.data;
+          openPushDestination(
+            typeof data?.type === "string" ? data.type : undefined,
+            typeof data?.entityId === "string" ? data.entityId : undefined,
+          );
+        }
       })
       .catch((e: unknown) => console.error("Could not read the FCM notification that opened Postrr", e));
     void notifee.getInitialNotification()
       .then((localNotification) => {
-        const notificationType = localNotification?.notification.data?.type;
-        if (typeof notificationType === "string") openPushDestination(notificationType);
+        const data = localNotification?.notification.data;
+        if (data) {
+          openPushDestination(
+            typeof data.type === "string" ? data.type : undefined,
+            typeof data.entityId === "string" ? data.entityId : undefined,
+          );
+        }
       })
       .catch((e: unknown) => console.error("Could not read the local notification that opened Postrr", e));
     void registerPushToken(() => mounted).catch((e: unknown) => {
@@ -476,6 +553,15 @@ export default function App() {
       .then((data) => setSavedPosts(data.items || []))
       .catch((e) => setToast(e instanceof Error ? e.message : "Could not load saved posts"))
       .finally(() => setSavedLoading(false));
+  }, [screen, token]);
+
+  useEffect(() => {
+    if (!token || screen !== "scheduled") return;
+    setScheduledLoading(true);
+    api<{ items: Post[] }>("/api/me/scheduled-posts", token)
+      .then((data) => setScheduledPosts(data.items || []))
+      .catch((e: unknown) => setToast(e instanceof Error ? e.message : "Could not load scheduled posts"))
+      .finally(() => setScheduledLoading(false));
   }, [screen, token]);
 
   useEffect(() => {
@@ -545,6 +631,7 @@ export default function App() {
     setStories((items) => items.map(replace));
     setSearchPosts((items) => items.map(replace));
     setSavedPosts((items) => items.map(replace));
+    setScheduledPosts((items) => items.map(replace));
     setActiveStory((item) => item?.id === updated.id ? updated : item);
   };
 
@@ -556,6 +643,7 @@ export default function App() {
       setStories((items) => items.filter((item) => item.id !== post.id));
       setSearchPosts((items) => items.filter((item) => item.id !== post.id));
       setSavedPosts((items) => items.filter((item) => item.id !== post.id));
+      setScheduledPosts((items) => items.filter((item) => item.id !== post.id));
       setActiveStory((item) => item?.id === post.id ? null : item);
       setToast("Post deleted");
     } catch (e) {
@@ -563,15 +651,53 @@ export default function App() {
     }
   };
 
+  const hidePost = async (post: Post, reason: string) => {
+    if (!token) return;
+    try {
+      await api(`/api/posts/${post.id}/hide`, token, {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      });
+      setPosts((items) => items.filter((item) => item.id !== post.id));
+      setStories((items) => items.filter((item) => item.id !== post.id));
+      setSearchPosts((items) => items.filter((item) => item.id !== post.id));
+      setSavedPosts((items) => items.filter((item) => item.id !== post.id));
+      setFocusedPost((item) => item?.id === post.id ? null : item);
+      setToast("Post hidden from your feed");
+    } catch (e) {
+      setToast(e instanceof Error ? e.message : "Could not hide post");
+    }
+  };
+
   const managePost = (post: Post) => {
+    if (!user || post.author.id !== user.id) {
+      Alert.alert("Post options", undefined, [
+        { text: "Cancel", style: "cancel" },
+        { text: "Hide post", onPress: () => setHideReasonPost(post) },
+      ]);
+      return;
+    }
     Alert.alert("Manage post", undefined, [
       { text: "Cancel", style: "cancel" },
       { text: "Edit", onPress: () => setEditingPost(post) },
-      { text: "Delete", style: "destructive", onPress: () => { void deletePost(post); } },
+      {
+        text: "Delete",
+        style: "destructive",
+        onPress: () => Alert.alert("Delete post?", "This post will be removed from Postrr.", [
+          { text: "Cancel", style: "cancel" },
+          { text: "Delete", style: "destructive", onPress: () => { void deletePost(post); } },
+        ]),
+      },
     ]);
   };
 
   const onPublished = (created: Post) => {
+    if (created.status === "SCHEDULED") {
+      setScheduledPosts((items) => [created, ...items.filter((item) => item.id !== created.id)]);
+      setToast("Post scheduled");
+      setScreen("scheduled");
+      return;
+    }
     if (created.kind === "STORY") {
       setStories((items) => [created, ...items]);
       setToast("Story published (24h) ✨");
@@ -608,6 +734,14 @@ export default function App() {
     setPosts([]);
     setStories([]);
   };
+  const confirmLogout = () => Alert.alert("Log out?", "Are you sure you want to log out of Postrr?", [
+    { text: "Cancel", style: "cancel" },
+    {
+      text: "Log out",
+      style: "destructive",
+      onPress: () => { void logout().catch((e: unknown) => setToast(e instanceof Error ? e.message : "Could not log out")); },
+    },
+  ]);
 
   const header = useMemo(
     () => (
@@ -678,6 +812,7 @@ export default function App() {
                 onComment={(id) => setCommentPostId(id)}
                 onShare={onSharePost}
                 onManage={managePost}
+                onViewProfile={openUserProfile}
               />
             )}
             ListHeaderComponent={
@@ -698,10 +833,22 @@ export default function App() {
                     <Text style={styles.storyName}>Your story</Text>
                   </Pressable>
                   {storyGroups.map((group) => (
-                    <Pressable key={group.id} style={styles.storyItem} onPress={() => setActiveStory(group.stories[0])}>
+                    <View key={group.id} style={styles.storyItem}>
+                      <Pressable onPress={() => setActiveStory(group.stories[0])}>
                       <Avatar user={{ name: group.author.name, username: group.author.username, image: group.author.image }} size={55} ring />
-                      <Text numberOfLines={1} style={styles.storyName}>@{group.author.username || "story"}</Text>
-                    </Pressable>
+                      </Pressable>
+                      <Pressable
+                        disabled={!group.author.username}
+                        onPress={() => openUserProfile({
+                          id: group.author.id || group.id,
+                          name: group.author.name,
+                          username: group.author.username,
+                          image: group.author.image,
+                        })}
+                      >
+                        <Text numberOfLines={1} style={styles.storyName}>@{group.author.username || "story"}</Text>
+                      </Pressable>
+                    </View>
                   ))}
                   {storyGroups.length === 0 && (
                     <View style={styles.storyHint}>
@@ -756,9 +903,17 @@ export default function App() {
         ) : screen === "create" ? (
           <CreateScreen token={token} user={user} initialKind={createKind} onPublished={onPublished} />
         ) : screen === "chat" ? (
-          <ChatScreen token={token} user={user} initialPeer={chatPeer} onClearInitialPeer={() => setChatPeer(null)} />
+          <ChatScreen
+            token={token}
+            user={user}
+            initialPeer={chatPeer}
+            onClearInitialPeer={() => setChatPeer(null)}
+            initialConversationId={pendingConversationId}
+            onClearInitialConversation={() => setPendingConversationId(null)}
+            onViewProfile={openUserProfile}
+          />
         ) : screen === "profile" ? (
-          <ScrollView contentContainerStyle={styles.screenContent} showsVerticalScrollIndicator={false}>
+          <ScrollView style={styles.profileScroll} contentContainerStyle={styles.screenContent} showsVerticalScrollIndicator={false}>
             <Text style={styles.eyebrow}>YOUR CORNER</Text>
             <View style={styles.profileCard}>
               <Avatar user={{ name: user.name, username: user.username, image: user.image }} size={76} ring />
@@ -803,12 +958,17 @@ export default function App() {
               <Text style={styles.savedLinkText}>Saved posts</Text>
               <Ionicons name="chevron-forward" color={c.muted} size={16} />
             </Pressable>
+            <Pressable onPress={() => setScreen("scheduled")} style={styles.savedLink}>
+              <Ionicons name="time-outline" color={c.orange} size={18} />
+              <Text style={styles.savedLinkText}>Scheduled posts</Text>
+              <Ionicons name="chevron-forward" color={c.muted} size={16} />
+            </Pressable>
             <Pressable onPress={() => setScreen("alerts")} style={styles.savedLink}>
               <Ionicons name="notifications-outline" color={c.orange} size={18} />
               <Text style={styles.savedLinkText}>Notifications</Text>
               <Ionicons name="chevron-forward" color={c.muted} size={16} />
             </Pressable>
-            <Pressable onPress={() => void logout()} style={styles.logout}>
+            <Pressable onPress={confirmLogout} style={styles.logout}>
               <Ionicons name="log-out-outline" color="#ff847a" size={19} />
               <Text style={styles.logoutText}>Sign out</Text>
             </Pressable>
@@ -826,15 +986,17 @@ export default function App() {
             onShare={onSharePost}
             onManage={managePost}
             onMessageUser={(person) => { setChatPeer(person); setScreen("chat"); }}
-            onViewProfile={(person) => {
-              if (!person.username) return;
-              setProfileUsername(person.username);
-              setProfileReturnScreen("explore");
-              setScreen("user-profile");
-            }}
+            onViewProfile={openUserProfile}
           />
         ) : screen === "alerts" ? (
-          <AlertsScreen items={notifications} loading={notificationsLoading} />
+          <AlertsScreen
+            items={notifications}
+            loading={notificationsLoading}
+            onOpen={(item) => {
+              if (item.entityId) openPushDestination(item.type, item.entityId);
+              else if (item.actor) openUserProfile(item.actor);
+            }}
+          />
         ) : screen === "profile-settings" ? (
           <ProfileEditorScreen
             token={token}
@@ -862,6 +1024,7 @@ export default function App() {
             onSharePost={onSharePost}
             onComment={(id) => setCommentPostId(id)}
             onManagePost={managePost}
+            onViewProfile={openUserProfile}
           />
         ) : screen === "saved" ? (
           <SavedScreen
@@ -872,7 +1035,36 @@ export default function App() {
             onComment={(id) => setCommentPostId(id)}
             onShare={onSharePost}
             onManage={managePost}
+            onViewProfile={openUserProfile}
           />
+        ) : screen === "scheduled" ? (
+          <ScheduledPostsScreen
+            posts={scheduledPosts}
+            loading={scheduledLoading}
+            currentUserId={user.id}
+            onManage={managePost}
+            onViewProfile={openUserProfile}
+          />
+        ) : screen === "post-detail" ? (
+          <ScrollView style={styles.secondaryScreen} contentContainerStyle={styles.secondaryContent}>
+            <Pressable onPress={() => setScreen("home")} style={styles.detailBack}>
+              <Ionicons name="chevron-back" size={20} color={c.ink} />
+              <Text style={styles.detailBackText}>Back</Text>
+            </Pressable>
+            {focusedPostLoading && <ActivityIndicator color={c.orange} style={{ margin: 24 }} />}
+            {!!focusedPostError && <Text style={styles.detailError}>{focusedPostError}</Text>}
+            {focusedPost && (
+              <PostCard
+                post={focusedPost}
+                currentUserId={user.id}
+                onAction={act}
+                onComment={(id) => setCommentPostId(id)}
+                onShare={onSharePost}
+                onManage={managePost}
+                onViewProfile={openUserProfile}
+              />
+            )}
+          </ScrollView>
         ) : null}
 
         <BottomNavigation screen={screen} onScreen={setScreen} onCreate={() => openCreate("POST")} />
@@ -893,6 +1085,7 @@ export default function App() {
           onShare={onSharePost}
           onComment={setCommentPostId}
           onManage={managePost}
+          onViewProfile={openUserProfile}
         />
         <CommentsModal
           visible={Boolean(commentPostId)}
@@ -911,6 +1104,42 @@ export default function App() {
             setToast("Post updated");
           }}
         />
+        <Modal
+          visible={Boolean(hideReasonPost)}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setHideReasonPost(null)}
+        >
+          <View style={styles.reasonBackdrop}>
+            <View style={styles.reasonSheet}>
+              <Text style={styles.reasonTitle}>Why hide this post?</Text>
+              <Text style={styles.reasonHint}>Choose what best describes it.</Text>
+              {[
+                ["NOT_INTERESTED", "Not interested"],
+                ["INAPPROPRIATE", "Inappropriate"],
+                ["SPAM", "Spam"],
+                ["REPEATED", "Repeated content"],
+                ["OTHER", "Other"],
+              ].map(([reason, label]) => (
+                <Pressable
+                  key={reason}
+                  onPress={() => {
+                    const post = hideReasonPost;
+                    setHideReasonPost(null);
+                    if (post) void hidePost(post, reason);
+                  }}
+                  style={styles.reasonOption}
+                >
+                  <Text style={styles.reasonOptionText}>{label}</Text>
+                  <Ionicons name="chevron-forward" size={17} color={c.muted} />
+                </Pressable>
+              ))}
+              <Pressable onPress={() => setHideReasonPost(null)} style={styles.reasonCancel}>
+                <Text style={styles.reasonCancelText}>Cancel</Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal>
       </SafeAreaView>
     </SafeAreaProvider>
   );
@@ -928,6 +1157,7 @@ function StoryViewerModal({
   onShare,
   onComment,
   onManage,
+  onViewProfile,
 }: {
   story: Post | null;
   stories: Post[];
@@ -940,6 +1170,7 @@ function StoryViewerModal({
   onShare: (post: Post) => void;
   onComment: (postId: string) => void;
   onManage: (post: Post) => void;
+  onViewProfile: (person: SearchUser) => void;
 }) {
   const progress = useRef(new Animated.Value(0)).current;
   const storyList = stories.length ? stories : story ? [story] : [];
@@ -995,11 +1226,30 @@ function StoryViewerModal({
           ))}
         </View>
         <View style={styles.storyHeader}>
-          <Avatar user={{ name: story.author.name, username: story.author.username, image: story.author.image }} size={36} ring />
-          <View style={{ flex: 1 }}>
+          <Pressable
+            disabled={!story.author.username}
+            onPress={() => onViewProfile({
+              id: story.author.id || story.id,
+              name: story.author.name,
+              username: story.author.username,
+              image: story.author.image,
+            })}
+          >
+            <Avatar user={{ name: story.author.name, username: story.author.username, image: story.author.image }} size={36} ring />
+          </Pressable>
+          <Pressable
+            disabled={!story.author.username}
+            onPress={() => onViewProfile({
+              id: story.author.id || story.id,
+              name: story.author.name,
+              username: story.author.username,
+              image: story.author.image,
+            })}
+            style={{ flex: 1 }}
+          >
             <Text style={styles.authorName}>{story.author.name || story.author.username}</Text>
             <Text style={styles.handle}>@{story.author.username} · {relative(story.createdAt)}</Text>
-          </View>
+          </Pressable>
           {story.author.id === currentUserId && (
             <Pressable onPress={() => onManage(story)} style={styles.iconButton} accessibilityLabel="Manage story">
               <Ionicons name="ellipsis-horizontal" size={19} color="#fff" />
@@ -1012,7 +1262,7 @@ function StoryViewerModal({
         <View style={styles.storyStage}>
           {mediaUri && story.mediaType === "IMAGE" && <MediaImage uri={mediaUri} resizeMode="contain" style={styles.storyMedia} />}
           {mediaUri && story.mediaType === "VIDEO" && <VideoPlayer uri={mediaUri} height={460} autoPlay loop />}
-          {!!story.caption && <Text style={styles.storyCaption}>{story.caption}</Text>}
+          {!!story.caption && <Text style={styles.storyCaption}>{renderMentions(story.caption, onViewProfile)}</Text>}
           <Pressable
             accessibilityLabel="Previous story"
             onPress={previousStory}
@@ -1076,7 +1326,7 @@ function EditPostModal({
         method: "PATCH",
         body: JSON.stringify({
           caption: cleanCaption,
-          ...(post.kind === "JOB" ? { details } : {}),
+          details,
         }),
       });
       onSaved(updated);
@@ -1121,6 +1371,25 @@ function EditPostModal({
                 <TextInput value={details.applyUrl ?? ""} onChangeText={(value) => setJobDetail("applyUrl", value)} placeholder="Application URL" placeholderTextColor="#737b8a" style={styles.editInput} autoCapitalize="none" keyboardType="url" maxLength={240} />
               </View>
             )}
+            <View style={styles.editJobFields}>
+              <TextInput
+                value={details.occasion ?? ""}
+                onChangeText={(value) => setJobDetail("occasion", value)}
+                placeholder="Celebration or occasion"
+                placeholderTextColor="#737b8a"
+                style={styles.editInput}
+                maxLength={80}
+              />
+              <TextInput
+                value={details.occasionDate ?? ""}
+                onChangeText={(value) => setJobDetail("occasionDate", value)}
+                placeholder="Occasion date (YYYY-MM-DD)"
+                placeholderTextColor="#737b8a"
+                style={styles.editInput}
+                maxLength={10}
+                keyboardType="numbers-and-punctuation"
+              />
+            </View>
             {!!error && <Text style={styles.errorText}>{error}</Text>}
             <Pressable onPress={() => void save()} disabled={busy} style={[styles.editSave, busy && { opacity: 0.6 }]}>
               {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.editSaveText}>Save changes</Text>}
@@ -1180,6 +1449,7 @@ function PostCard({
   onComment,
   onShare,
   onManage,
+  onViewProfile,
 }: {
   post: Post;
   currentUserId: string;
@@ -1188,6 +1458,7 @@ function PostCard({
   onComment: (postId: string) => void;
   onShare: (post: Post) => void;
   onManage: (post: Post) => void;
+  onViewProfile: (person: SearchUser) => void;
 }) {
   const badge = post.kind && post.kind !== "POST" ? post.kind.toLowerCase() : null;
   const mediaUri = resolveMediaUrl(post.mediaUrl);
@@ -1195,26 +1466,31 @@ function PostCard({
     if (!url) return;
     void WebBrowser.openBrowserAsync(url).catch(() => void Linking.openURL(url).catch(() => {}));
   };
+  const author = { id: post.author.id || "", name: post.author.name, username: post.author.username, image: post.author.image };
   return (
     <View style={styles.postCard}>
       <View style={styles.postHeader}>
-        <Avatar user={{ name: post.author.name, username: post.author.username, image: post.author.image }} size={42} />
-        <View style={styles.postIdentity}>
+        <Pressable disabled={!post.author.username} onPress={() => onViewProfile(author)}>
+          <Avatar user={author} size={42} />
+        </Pressable>
+        <Pressable disabled={!post.author.username} onPress={() => onViewProfile(author)} style={styles.postIdentity}>
           <View style={styles.nameRow}>
             <Text numberOfLines={1} style={styles.authorName}>{post.author.name || post.author.username || "Postrr member"}</Text>
             {badge && <View style={styles.kindBadge}><Text style={styles.kindText}>{badge}</Text></View>}
           </View>
           <Text style={styles.handle}>@{post.author.username || "member"} <Text style={styles.dotSep}>·</Text> {relative(post.createdAt)}</Text>
-        </View>
+        </Pressable>
         {post.edited && <Text style={styles.postEdited}>Edited</Text>}
-        {post.author.id === currentUserId && (
-          <Pressable onPress={() => onManage(post)} style={styles.iconButton} accessibilityLabel="Manage post">
-            <Ionicons name="ellipsis-horizontal" size={18} color={c.muted} />
-          </Pressable>
-        )}
+        <Pressable
+          onPress={() => onManage(post)}
+          style={styles.iconButton}
+          accessibilityLabel={post.author.id === currentUserId ? "Manage post" : "Post options"}
+        >
+          <Ionicons name="ellipsis-horizontal" size={18} color={c.muted} />
+        </Pressable>
       </View>
 
-      {!!post.caption && <Text style={styles.postCaption}>{post.caption}</Text>}
+      {!!post.caption && <Text style={styles.postCaption}>{renderMentions(post.caption, onViewProfile)}</Text>}
 
       {post.kind === "JOB" && (post.details?.company || post.details?.jobLocation || post.details?.salary || post.details?.applyUrl) && (
         <View style={styles.jobCard}>
@@ -1237,6 +1513,23 @@ function PostCard({
         </View>
       )}
 
+      {!!post.details?.occasion && (
+      <View style={styles.occasionBadge}>
+        <Ionicons name="calendar-outline" size={14} color={c.mint} />
+        <Text style={styles.occasionText}>
+          {post.details.occasion}{post.details.occasionDate ? ` · ${post.details.occasionDate}` : ""}
+        </Text>
+      </View>
+      )}
+      {post.status === "SCHEDULED" && post.scheduledAt && (
+        <View style={styles.scheduledBadge}>
+          <Ionicons name="time-outline" size={14} color={c.orange} />
+          <Text style={styles.scheduledText}>
+            Scheduled for {new Date(post.scheduledAt).toLocaleString()}
+          </Text>
+        </View>
+      )}
+
       {mediaUri && post.mediaType === "IMAGE" && <MediaImage uri={mediaUri} style={styles.postImage} />}
       {mediaUri && post.mediaType === "VIDEO" && <VideoPlayer uri={mediaUri} height={290} lazy isActive={isVideoActive} />}
       {mediaUri && post.mediaType === "DOCUMENT" && (
@@ -1256,23 +1549,25 @@ function PostCard({
         </View>
       )}
 
-      <View style={styles.postActions}>
-        <Pressable onPress={() => onAction(post, "like")} style={styles.action}>
-          <Ionicons name={post.liked ? "heart" : "heart-outline"} size={20} color={post.liked ? c.orange : c.muted} />
-          <Text style={[styles.actionCount, post.liked && { color: c.orange }]}>{post.likeCount}</Text>
-        </Pressable>
-        <Pressable onPress={() => onComment(post.id)} style={styles.action}>
-          <Ionicons name="chatbubble-ellipses-outline" size={19} color={c.muted} />
-          <Text style={styles.actionCount}>{post.commentCount}</Text>
-        </Pressable>
-        <Pressable onPress={() => onShare(post)} style={styles.action}>
-          <Ionicons name="paper-plane-outline" size={19} color={c.muted} />
-        </Pressable>
-        <View style={{ flex: 1 }} />
-        <Pressable onPress={() => onAction(post, "bookmark")} style={styles.action}>
-          <Ionicons name={post.bookmarked ? "bookmark" : "bookmark-outline"} size={19} color={post.bookmarked ? c.mint : c.muted} />
-        </Pressable>
-      </View>
+      {post.status !== "SCHEDULED" && (
+        <View style={styles.postActions}>
+          <Pressable onPress={() => onAction(post, "like")} style={styles.action}>
+            <Ionicons name={post.liked ? "heart" : "heart-outline"} size={20} color={post.liked ? c.orange : c.muted} />
+            <Text style={[styles.actionCount, post.liked && { color: c.orange }]}>{post.likeCount}</Text>
+          </Pressable>
+          <Pressable onPress={() => onComment(post.id)} style={styles.action}>
+            <Ionicons name="chatbubble-ellipses-outline" size={19} color={c.muted} />
+            <Text style={styles.actionCount}>{post.commentCount}</Text>
+          </Pressable>
+          <Pressable onPress={() => onShare(post)} style={styles.action}>
+            <Ionicons name="paper-plane-outline" size={19} color={c.muted} />
+          </Pressable>
+          <View style={{ flex: 1 }} />
+          <Pressable onPress={() => onAction(post, "bookmark")} style={styles.action}>
+            <Ionicons name={post.bookmarked ? "bookmark" : "bookmark-outline"} size={19} color={post.bookmarked ? c.mint : c.muted} />
+          </Pressable>
+        </View>
+      )}
     </View>
   );
 }
@@ -1323,6 +1618,7 @@ function ExploreScreen({
           onComment={onComment}
           onShare={onShare}
           onManage={onManage}
+          onViewProfile={onViewProfile}
         />
       )}
       ListHeaderComponent={
@@ -1383,7 +1679,15 @@ function ExploreScreen({
   );
 }
 
-function AlertsScreen({ items, loading }: { items: NotificationItem[]; loading: boolean }) {
+function AlertsScreen({
+  items,
+  loading,
+  onOpen,
+}: {
+  items: NotificationItem[];
+  loading: boolean;
+  onOpen: (item: NotificationItem) => void;
+}) {
   return (
     <ScrollView style={styles.secondaryScreen} contentContainerStyle={styles.secondaryContent}>
       <Text style={styles.eyebrow}>STAY IN THE LOOP</Text>
@@ -1398,7 +1702,7 @@ function AlertsScreen({ items, loading }: { items: NotificationItem[]; loading: 
         </View>
       ) : (
         items.map((item) => (
-          <View key={item.id} style={styles.alertRow}>
+          <Pressable key={item.id} onPress={() => onOpen(item)} style={styles.alertRow}>
             <Avatar user={{ name: item.actor?.name, username: item.actor?.username, image: item.actor?.image }} size={40} />
             <View style={{ flex: 1 }}>
               <Text style={styles.alertTitle}>
@@ -1409,7 +1713,7 @@ function AlertsScreen({ items, loading }: { items: NotificationItem[]; loading: 
               <Text style={styles.handle}>{relative(item.createdAt)} ago</Text>
             </View>
             {!item.readAt && <View style={styles.alertUnread} />}
-          </View>
+          </Pressable>
         ))
       )}
     </ScrollView>
@@ -1424,6 +1728,7 @@ function SavedScreen({
   onComment,
   onShare,
   onManage,
+  onViewProfile,
 }: {
   posts: Post[];
   loading: boolean;
@@ -1432,6 +1737,7 @@ function SavedScreen({
   onComment: (postId: string) => void;
   onShare: (post: Post) => void;
   onManage: (post: Post) => void;
+  onViewProfile: (person: SearchUser) => void;
 }) {
   const videos = useVisibleVideoId();
   return (
@@ -1449,6 +1755,7 @@ function SavedScreen({
           onComment={onComment}
           onShare={onShare}
           onManage={onManage}
+          onViewProfile={onViewProfile}
         />
       )}
       contentContainerStyle={styles.secondaryContent}
@@ -1465,6 +1772,55 @@ function SavedScreen({
               <View style={styles.emptyIcon}><Ionicons name="bookmark-outline" color={c.orange} size={25} /></View>
               <Text style={styles.emptyTitle}>Your reading list starts here</Text>
               <Text style={styles.emptyCopy}>Save posts from your feed and come back when you have a minute.</Text>
+            </View>
+      }
+      showsVerticalScrollIndicator={false}
+    />
+  );
+}
+
+function ScheduledPostsScreen({
+  posts,
+  loading,
+  currentUserId,
+  onManage,
+  onViewProfile,
+}: {
+  posts: Post[];
+  loading: boolean;
+  currentUserId: string;
+  onManage: (post: Post) => void;
+  onViewProfile: (person: SearchUser) => void;
+}) {
+  return (
+    <FlatList
+      data={posts}
+      keyExtractor={(item) => item.id}
+      renderItem={({ item }) => (
+        <PostCard
+          post={item}
+          currentUserId={currentUserId}
+          onAction={() => {}}
+          onComment={() => {}}
+          onShare={() => {}}
+          onManage={onManage}
+          onViewProfile={onViewProfile}
+        />
+      )}
+      contentContainerStyle={styles.secondaryContent}
+      ListHeaderComponent={
+        <>
+          <Text style={styles.eyebrow}>COMING UP</Text>
+          <Text style={styles.screenTitle}>Scheduled posts</Text>
+        </>
+      }
+      ListEmptyComponent={
+        loading
+          ? <View style={styles.dataLoading}><ActivityIndicator color={c.orange} /><Text style={styles.muted}>Loading scheduled posts…</Text></View>
+          : <View style={styles.emptyCard}>
+              <View style={styles.emptyIcon}><Ionicons name="time-outline" color={c.orange} size={25} /></View>
+              <Text style={styles.emptyTitle}>Nothing scheduled</Text>
+              <Text style={styles.emptyCopy}>Choose a future date and time while creating a post.</Text>
             </View>
       }
       showsVerticalScrollIndicator={false}
@@ -1518,6 +1874,10 @@ const styles = StyleSheet.create({
   kindBadge: { backgroundColor: "rgba(155,119,245,.13)", paddingHorizontal: 7, paddingVertical: 3, borderRadius: 99 },
   kindText: { color: "#c3aaff", fontSize: 8, textTransform: "capitalize", fontWeight: "700" },
   postCaption: { color: "#e8e7e5", fontSize: 13, lineHeight: 20, marginTop: 13, marginBottom: 4 },
+  occasionBadge: { alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 5, marginTop: 9, paddingHorizontal: 9, paddingVertical: 6, borderRadius: 99, backgroundColor: "rgba(71,221,176,.1)" },
+  occasionText: { color: c.mint, fontSize: 10, fontWeight: "600" },
+  scheduledBadge: { alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 5, marginTop: 8, paddingHorizontal: 9, paddingVertical: 6, borderRadius: 99, backgroundColor: "rgba(255,100,46,.12)" },
+  scheduledText: { color: c.orange, fontSize: 10, fontWeight: "600" },
   postImage: { width: "100%", height: 240, borderRadius: 15, marginTop: 11, backgroundColor: c.surface2 },
   jobCard: { marginTop: 10, padding: 12, borderRadius: 14, borderWidth: 1, borderColor: "rgba(71,221,176,0.22)", backgroundColor: "rgba(71,221,176,0.06)", gap: 6 },
   jobRow: { flexDirection: "row", alignItems: "center", gap: 8 },
@@ -1558,6 +1918,7 @@ const styles = StyleSheet.create({
   navLabel: { color: "#747c8d", fontSize: 9, fontWeight: "600" },
   navLabelActive: { color: c.orange },
   screenContent: { flex: 1, padding: 21, paddingTop: 27 },
+  profileScroll: { flex: 1 },
   screenTitle: { color: c.ink, fontSize: 27, lineHeight: 34, fontWeight: "800", letterSpacing: -0.6, marginBottom: 18 },
   composer: { padding: 16, backgroundColor: c.surface, borderRadius: 21, borderColor: c.line, borderWidth: 1 },
   profileCard: { marginTop: 8, alignItems: "center", padding: 24, backgroundColor: c.surface, borderRadius: 22, borderWidth: 1, borderColor: c.line },
@@ -1573,6 +1934,17 @@ const styles = StyleSheet.create({
   logoutText: { color: "#ff847a", fontWeight: "600", fontSize: 12 },
   savedLink: { width: "100%", flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 13, paddingHorizontal: 13, marginTop: 11, borderWidth: 1, borderColor: c.line, borderRadius: 13, backgroundColor: c.surface },
   savedLinkText: { color: c.ink, fontWeight: "600", fontSize: 12, flex: 1 },
+  detailBack: { flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: 4, marginBottom: 14 },
+  detailBackText: { color: c.ink, fontSize: 13, fontWeight: "600" },
+  detailError: { color: "#ff9388", fontSize: 12, textAlign: "center", margin: 14 },
+  reasonBackdrop: { flex: 1, justifyContent: "flex-end", backgroundColor: "rgba(0,0,0,.65)" },
+  reasonSheet: { padding: 20, paddingBottom: 30, backgroundColor: c.bg, borderTopLeftRadius: 22, borderTopRightRadius: 22, borderWidth: 1, borderColor: c.line },
+  reasonTitle: { color: c.ink, fontSize: 17, fontWeight: "800" },
+  reasonHint: { color: c.muted, fontSize: 11, marginTop: 4, marginBottom: 12 },
+  reasonOption: { minHeight: 48, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: 1, borderBottomColor: c.line },
+  reasonOptionText: { color: c.ink, fontSize: 13 },
+  reasonCancel: { alignItems: "center", paddingVertical: 13, marginTop: 7, backgroundColor: c.surface, borderRadius: 12 },
+  reasonCancelText: { color: c.ink, fontSize: 13, fontWeight: "700" },
   secondaryScreen: { flex: 1 },
   secondaryContent: { padding: 19, paddingTop: 25, paddingBottom: 20 },
   searchBox: { minHeight: 48, borderRadius: 15, borderWidth: 1, borderColor: c.line, backgroundColor: c.surface, paddingHorizontal: 14, flexDirection: "row", alignItems: "center", gap: 9, marginBottom: 15 },

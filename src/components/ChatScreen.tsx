@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Image,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   RefreshControl,
@@ -36,18 +38,38 @@ function ChatAvatar({ user, size = 44 }: { user?: { name?: string | null; userna
   );
 }
 
+type CallView = {
+  id: string;
+  type: "VOICE" | "VIDEO";
+  status: "RINGING" | "ACTIVE" | "ENDED";
+  initiatorId: string;
+  participants: Array<{
+    userId: string;
+    status: "RINGING" | "ACCEPTED" | "DECLINED" | "LEFT";
+    user: SearchUser;
+  }>;
+};
+
 export function ChatScreen({
   token,
   user,
   initialPeer,
   onClearInitialPeer,
+  initialConversationId,
+  onClearInitialConversation,
+  onViewProfile,
 }: {
   token: string;
   user: User;
   initialPeer?: SearchUser | null;
   onClearInitialPeer?: () => void;
+  initialConversationId?: string | null;
+  onClearInitialConversation?: () => void;
+  onViewProfile: (person: SearchUser) => void;
 }) {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [conversationsLoaded, setConversationsLoaded] = useState(false);
+  const [archiveMode, setArchiveMode] = useState(false);
   const [active, setActive] = useState<ConversationSummary | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -66,6 +88,16 @@ export function ChatScreen({
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [groupInvites, setGroupInvites] = useState<Array<{ id: string; title: string | null; members: SearchUser[] }>>([]);
   const [inviteActionId, setInviteActionId] = useState<string | null>(null);
+  const [memberSheetVisible, setMemberSheetVisible] = useState(false);
+  const [groupMembers, setGroupMembers] = useState<Array<SearchUser & { role: string; status: string; isBlockedByViewer: boolean }>>([]);
+  const [groupIsAdmin, setGroupIsAdmin] = useState(false);
+  const [addMemberMode, setAddMemberMode] = useState(false);
+  const [memberSearchQuery, setMemberSearchQuery] = useState("");
+  const [memberSearchUsers, setMemberSearchUsers] = useState<SearchUser[]>([]);
+  const [memberSearchLoading, setMemberSearchLoading] = useState(false);
+  const [callView, setCallView] = useState<CallView | null>(null);
+  const [callSheetVisible, setCallSheetVisible] = useState(false);
+  const [callBusy, setCallBusy] = useState(false);
   const listRef = useRef<FlatList<ChatMessage>>(null);
   const activeConversationId = useRef<string | null>(null);
   const lastMessageId = useRef<string | undefined>(undefined);
@@ -74,7 +106,7 @@ export function ChatScreen({
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
     try {
-      const data = await api<{ items: ConversationSummary[] }>("/api/conversations", token);
+      const data = await api<{ items: ConversationSummary[] }>(`/api/conversations${archiveMode ? "?archived=1" : ""}`, token);
       setConversations(data.items || []);
       setError("");
     } catch (e) {
@@ -82,12 +114,20 @@ export function ChatScreen({
     } finally {
       setLoading(false);
       setRefreshing(false);
+      setConversationsLoaded(true);
     }
-  }, [token]);
+  }, [archiveMode, token]);
 
   useEffect(() => {
     void loadConversations();
   }, [loadConversations]);
+
+  useEffect(() => {
+    if (!initialConversationId || !conversationsLoaded) return;
+    const conversation = conversations.find((item) => item.id === initialConversationId);
+    if (conversation) setActive(conversation);
+    onClearInitialConversation?.();
+  }, [initialConversationId, conversations, conversationsLoaded, onClearInitialConversation]);
 
   const loadGroupInvites = useCallback(async () => {
     try {
@@ -192,6 +232,158 @@ export function ChatScreen({
       setError(e instanceof Error ? e.message : "Could not update group invitation");
     } finally {
       setInviteActionId(null);
+    }
+  };
+
+  const toggleArchive = async (conversation: ConversationSummary) => {
+    try {
+      await api(`/api/conversations/${conversation.id}/archive`, token, {
+        method: "POST",
+        body: JSON.stringify({ archived: !archiveMode }),
+      });
+      await loadConversations();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not update archived chat");
+    }
+  };
+
+  const loadGroupMembers = useCallback(async (conversationId: string) => {
+    try {
+      const data = await api<{
+        isAdmin: boolean;
+        members: Array<SearchUser & { role: string; status: string; isBlockedByViewer: boolean }>;
+      }>(`/api/conversations/${conversationId}/members`, token);
+      setGroupMembers(data.members || []);
+      setGroupIsAdmin(data.isAdmin);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not load group members");
+    }
+  }, [token]);
+
+  useEffect(() => {
+    if (!memberSheetVisible || !addMemberMode) return;
+    const timer = setTimeout(() => {
+      const query = memberSearchQuery.trim();
+      if (query.length < 2) {
+        setMemberSearchUsers([]);
+        setMemberSearchLoading(false);
+        return;
+      }
+      setMemberSearchLoading(true);
+      api<{ users: SearchUser[] }>(`/api/search?q=${encodeURIComponent(query)}`, token)
+        .then((data) => {
+          const existingIds = new Set(groupMembers.map((member) => member.id));
+          setMemberSearchUsers((data.users || []).filter((person) =>
+            person.id !== user.id && !existingIds.has(person.id),
+          ));
+        })
+        .catch((e: unknown) => setError(e instanceof Error ? e.message : "Could not search people"))
+        .finally(() => setMemberSearchLoading(false));
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [addMemberMode, groupMembers, memberSearchQuery, memberSheetVisible, token, user.id]);
+
+  const inviteGroupMember = async (person: SearchUser) => {
+    if (!active) return;
+    try {
+      await api(`/api/conversations/${active.id}/members`, token, {
+        method: "POST",
+        body: JSON.stringify({ memberIds: [person.id] }),
+      });
+      setMemberSearchUsers((current) => current.filter((member) => member.id !== person.id));
+      setMemberSearchQuery("");
+      await loadGroupMembers(active.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not invite group member");
+    }
+  };
+
+  const removeGroupMember = async (memberId: string) => {
+    if (!active) return;
+    try {
+      await api(`/api/conversations/${active.id}/members`, token, {
+        method: "DELETE",
+        body: JSON.stringify({ memberId }),
+      });
+      if (memberId === user.id) {
+        setMemberSheetVisible(false);
+        setActive(null);
+        setMessages([]);
+        await loadConversations();
+      } else {
+        await loadGroupMembers(active.id);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not remove group member");
+    }
+  };
+
+  const blockGroupMember = async (member: SearchUser & { role: string; status: string; isBlockedByViewer: boolean }) => {
+    if (!member.username || !active) return;
+    try {
+      await api(`/api/users/${encodeURIComponent(member.username)}/block`, token, { method: "POST" });
+      if (!member.isBlockedByViewer && groupIsAdmin && member.status === "ACCEPTED") {
+        await removeGroupMember(member.id);
+      } else {
+        await loadGroupMembers(active.id);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not block group member");
+    }
+  };
+
+  const refreshCall = useCallback(async (conversationId: string) => {
+    try {
+      const data = await api<{ call: CallView | null }>(`/api/conversations/${conversationId}/calls`, token);
+      setCallView(data.call);
+      setCallSheetVisible(Boolean(data.call));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not check call status");
+    }
+  }, [token]);
+
+  useEffect(() => {
+    if (!active) {
+      setCallView(null);
+      setCallSheetVisible(false);
+      return;
+    }
+    void refreshCall(active.id);
+    const timer = setInterval(() => { void refreshCall(active.id); }, 3000);
+    return () => clearInterval(timer);
+  }, [active?.id, refreshCall]);
+
+  const startCall = async (type: "VOICE" | "VIDEO") => {
+    if (!active || callBusy) return;
+    setCallBusy(true);
+    setError("");
+    try {
+      const result = await api<{ call: CallView }>(`/api/conversations/${active.id}/calls`, token, {
+        method: "POST",
+        body: JSON.stringify({ type }),
+      });
+      setCallView(result.call);
+      setCallSheetVisible(true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not start call");
+    } finally {
+      setCallBusy(false);
+    }
+  };
+
+  const respondToCall = async (action: "accept" | "decline" | "end") => {
+    if (!callView || callBusy) return;
+    setCallBusy(true);
+    try {
+      await api(`/api/calls/${callView.id}`, token, {
+        method: "PATCH",
+        body: JSON.stringify({ action }),
+      });
+      await refreshCall(active!.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not update call");
+    } finally {
+      setCallBusy(false);
     }
   };
 
@@ -304,12 +496,201 @@ export function ChatScreen({
           </Pressable>
           {active.type === "GROUP" ? (
             <View style={styles.groupAvatar}><Ionicons name="people" size={18} color={c.mint} /></View>
-          ) : <ChatAvatar user={peer} size={36} />}
-          <View style={styles.flex}>
+          ) : (
+            <Pressable disabled={!peer?.username} onPress={() => peer && onViewProfile(peer)}>
+              <ChatAvatar user={peer} size={36} />
+            </Pressable>
+          )}
+          <Pressable
+            disabled={active.type === "DIRECT" && !peer?.username}
+            onPress={() => {
+              if (active.type === "GROUP") {
+                setMemberSheetVisible(true);
+                setAddMemberMode(false);
+                setError("");
+                void loadGroupMembers(active.id);
+              } else if (peer) {
+                onViewProfile(peer);
+              }
+            }}
+            style={styles.flex}
+          >
             <Text numberOfLines={1} style={styles.threadTitle}>{title}</Text>
-            <Text style={styles.threadSub}>{active.type === "GROUP" ? `${active.members.length} members` : peer?.username ? `@${peer.username}` : "Direct message"}</Text>
+            <Text style={styles.threadSub}>{active.type === "GROUP" ? "View members" : peer?.username ? `@${peer.username}` : "Direct message"}</Text>
+          </Pressable>
+          <View style={styles.callActions}>
+            <Pressable accessibilityLabel="Start voice call" disabled={callBusy} onPress={() => void startCall("VOICE")} style={styles.callButton}>
+              <Ionicons name="call-outline" size={18} color={c.ink} />
+            </Pressable>
+            <Pressable accessibilityLabel="Start video call" disabled={callBusy} onPress={() => void startCall("VIDEO")} style={styles.callButton}>
+              <Ionicons name="videocam-outline" size={19} color={c.ink} />
+            </Pressable>
           </View>
         </View>
+        <Modal
+          visible={callSheetVisible && Boolean(callView)}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setCallSheetVisible(false)}
+        >
+          <View style={styles.modalBackdrop}>
+            <View style={styles.callSheet}>
+              <View style={styles.callIcon}>
+                <Ionicons name={callView?.type === "VIDEO" ? "videocam" : "call"} size={25} color={c.mint} />
+              </View>
+              <Text style={styles.callTitle}>{callView?.type === "VIDEO" ? "Video call" : "Voice call"}</Text>
+              <Text style={styles.callStatus}>
+                {callView?.status === "ACTIVE"
+                  ? "Connected · signaling only"
+                  : callView?.initiatorId === user.id ? "Calling…" : "Incoming call"}
+              </Text>
+              <Text style={styles.callParticipants}>
+                {callView?.participants
+                  .filter((participant) => participant.status === "ACCEPTED")
+                  .map((participant) => participant.user?.name || participant.user?.username || "Member")
+                  .join(", ")}
+              </Text>
+              <Text style={styles.callNotice}>Call controls and secure signaling are ready. Live audio/video requires a WebRTC media connection.</Text>
+              <View style={styles.callControls}>
+                {callView?.status === "RINGING" && callView.initiatorId !== user.id && (
+                  <>
+                    <Pressable disabled={callBusy} onPress={() => void respondToCall("decline")} style={styles.declineCallButton}>
+                      <Ionicons name="close" size={19} color="#fff" />
+                      <Text style={styles.callControlText}>Decline</Text>
+                    </Pressable>
+                    <Pressable disabled={callBusy} onPress={() => void respondToCall("accept")} style={styles.acceptCallButton}>
+                      <Ionicons name="call" size={17} color="#fff" />
+                      <Text style={styles.callControlText}>Accept</Text>
+                    </Pressable>
+                  </>
+                )}
+                {(callView?.status === "ACTIVE" || callView?.initiatorId === user.id) && (
+                  <Pressable disabled={callBusy} onPress={() => void respondToCall("end")} style={styles.declineCallButton}>
+                    <Ionicons name="call" size={17} color="#fff" />
+                    <Text style={styles.callControlText}>End call</Text>
+                  </Pressable>
+                )}
+              </View>
+            </View>
+          </View>
+        </Modal>
+        <Modal
+          visible={memberSheetVisible}
+          transparent
+          animationType="slide"
+          onRequestClose={() => setMemberSheetVisible(false)}
+        >
+          <View style={styles.modalBackdrop}>
+            <View style={styles.membersSheet}>
+              <View style={styles.membersHeader}>
+                <View>
+                  <Text style={styles.membersTitle}>Group members</Text>
+                  <Text style={styles.rowSub}>{groupMembers.length} members</Text>
+                </View>
+                <Pressable onPress={() => setMemberSheetVisible(false)} style={styles.backBtn}>
+                  <Ionicons name="close" size={20} color={c.ink} />
+                </Pressable>
+              </View>
+              {groupIsAdmin && (
+                <Pressable
+                  style={styles.addMembersButton}
+                  onPress={() => {
+                    setAddMemberMode((value) => !value);
+                    setMemberSearchQuery("");
+                    setMemberSearchUsers([]);
+                  }}
+                >
+                  <Ionicons name={addMemberMode ? "close" : "person-add-outline"} size={16} color={c.mint} />
+                  <Text style={styles.addMembersText}>{addMemberMode ? "Cancel adding members" : "Add members"}</Text>
+                </Pressable>
+              )}
+              {addMemberMode && (
+                <View>
+                  <TextInput
+                    value={memberSearchQuery}
+                    onChangeText={setMemberSearchQuery}
+                    placeholder="Search people to invite"
+                    placeholderTextColor="#737b8a"
+                    style={styles.groupTitleInput}
+                    autoFocus
+                  />
+                  {memberSearchLoading && <ActivityIndicator color={c.orange} style={{ marginVertical: 7 }} />}
+                  {memberSearchUsers.map((person) => (
+                    <Pressable key={person.id} onPress={() => void inviteGroupMember(person)} style={styles.userRow}>
+                      <ChatAvatar user={person} size={36} />
+                      <View style={styles.flex}>
+                        <Text style={styles.rowTitle}>{person.name || person.username}</Text>
+                        <Text style={styles.rowSub}>@{person.username}</Text>
+                      </View>
+                      <Ionicons name="add-circle-outline" size={20} color={c.mint} />
+                    </Pressable>
+                  ))}
+                </View>
+              )}
+              <FlatList
+                data={groupMembers}
+                keyExtractor={(member) => member.id}
+                renderItem={({ item }) => (
+                  <View style={styles.memberRow}>
+                    <Pressable
+                      disabled={!item.username}
+                      onPress={() => onViewProfile(item)}
+                      style={styles.memberIdentity}
+                    >
+                      <ChatAvatar user={item} size={38} />
+                      <View style={styles.flex}>
+                        <Text style={styles.rowTitle}>{item.name || item.username || "Member"}{item.id === user.id ? " (you)" : ""}</Text>
+                        <Text style={styles.rowSub}>
+                          {item.status === "PENDING" ? "Invitation pending" : `@${item.username || "unknown"} · ${item.role.toLowerCase()}`}
+                        </Text>
+                      </View>
+                    </Pressable>
+                    {(groupIsAdmin && item.id !== user.id && item.status === "ACCEPTED") && (
+                      <Pressable
+                        accessibilityLabel={`Remove ${item.name || item.username}`}
+                        onPress={() => Alert.alert("Remove member?", `${item.name || item.username} will leave this group.`, [
+                          { text: "Cancel", style: "cancel" },
+                          { text: "Remove", style: "destructive", onPress: () => { void removeGroupMember(item.id); } },
+                        ])}
+                        style={styles.memberAction}
+                      >
+                        <Ionicons name="person-remove-outline" size={17} color={c.orange} />
+                      </Pressable>
+                    )}
+                    {item.id !== user.id && item.status === "ACCEPTED" && (
+                      <Pressable
+                        accessibilityLabel={`${item.isBlockedByViewer ? "Unblock" : "Block"} ${item.name || item.username}`}
+                        onPress={() => Alert.alert(item.isBlockedByViewer ? "Unblock this user?" : "Block this user?", groupIsAdmin && !item.isBlockedByViewer
+                          ? "They will be blocked and removed from this group."
+                          : item.isBlockedByViewer ? "They will be able to interact with you again." : "They will be blocked from interacting with you.",
+                        [
+                          { text: "Cancel", style: "cancel" },
+                          { text: item.isBlockedByViewer ? "Unblock" : "Block", style: item.isBlockedByViewer ? "default" : "destructive", onPress: () => { void blockGroupMember(item); } },
+                        ])}
+                        style={styles.memberAction}
+                      >
+                        <Ionicons name={item.isBlockedByViewer ? "checkmark-circle-outline" : "ban-outline"} size={17} color={c.muted} />
+                      </Pressable>
+                    )}
+                    {item.id === user.id && (
+                      <Pressable
+                        accessibilityLabel="Leave group"
+                        onPress={() => Alert.alert("Leave group?", "You will no longer see this group in your inbox.", [
+                          { text: "Cancel", style: "cancel" },
+                          { text: "Leave", style: "destructive", onPress: () => { void removeGroupMember(user.id); } },
+                        ])}
+                        style={styles.memberAction}
+                      >
+                        <Ionicons name="exit-outline" size={17} color={c.muted} />
+                      </Pressable>
+                    )}
+                  </View>
+                )}
+                ListEmptyComponent={<Text style={styles.emptyText}>No members found.</Text>}
+              />
+            </View>
+          </View>
+        </Modal>
         {!!error && <Text style={styles.errorBanner}>{error}</Text>}
         <FlatList
           ref={listRef}
@@ -324,7 +705,12 @@ export function ChatScreen({
               <View style={[styles.bubbleRow, mine && styles.bubbleRowMine]}>
                 <View style={[styles.bubble, mine ? styles.bubbleMine : styles.bubbleOther]}>
                   {!mine && active.type === "GROUP" && (
-                    <Text style={styles.senderName}>{item.sender?.name || item.sender?.username || "Group member"}</Text>
+                    <Pressable
+                      disabled={!item.sender?.username}
+                      onPress={() => item.sender && onViewProfile(item.sender)}
+                    >
+                      <Text style={styles.senderName}>{item.sender?.name || item.sender?.username || "Group member"}</Text>
+                    </Pressable>
                   )}
                   <Text style={[styles.bubbleText, mine && styles.bubbleTextMine, encrypted && { fontStyle: "italic", opacity: 0.75 }]}>{text}</Text>
                   <View style={styles.bubbleFooter}>
@@ -381,10 +767,17 @@ export function ChatScreen({
     <View style={styles.flex}>
       <View style={styles.listHeader}>
         <View>
-          <Text style={styles.eyebrow}>MESSAGES</Text>
-          <Text style={styles.screenTitle}>Inbox</Text>
+          <Text style={styles.eyebrow}>{archiveMode ? "OUT OF SIGHT" : "MESSAGES"}</Text>
+          <Text style={styles.screenTitle}>{archiveMode ? "Archived chats" : "Inbox"}</Text>
         </View>
         <View style={styles.headerActions}>
+          <Pressable
+            accessibilityLabel={archiveMode ? "Show inbox" : "Show archived chats"}
+            onPress={() => setArchiveMode((value) => !value)}
+            style={styles.groupBtn}
+          >
+            <Ionicons name={archiveMode ? "chatbubbles-outline" : "archive-outline"} size={18} color={c.ink} />
+          </Pressable>
           <Pressable
             accessibilityLabel="Start a group chat"
             onPress={() => {
@@ -514,11 +907,12 @@ export function ChatScreen({
           const peer = item.type === "DIRECT" ? item.members.find((m) => m.id !== user.id) : null;
           const title = item.type === "GROUP" ? item.title || "Group chat" : peer?.name || peer?.username || "Chat";
           return (
-            <Pressable onPress={() => setActive(item)} style={styles.convoRow}>
-              {item.type === "GROUP" ? (
-                <View style={styles.groupAvatar}><Ionicons name="people" size={19} color={c.mint} /></View>
-              ) : <ChatAvatar user={peer} size={46} />}
-              <View style={styles.flex}>
+            <View style={styles.convoRow}>
+              <Pressable onPress={() => setActive(item)} style={styles.convoBody}>
+                {item.type === "GROUP" ? (
+                  <View style={styles.groupAvatar}><Ionicons name="people" size={19} color={c.mint} /></View>
+                ) : <ChatAvatar user={peer} size={46} />}
+                <View style={styles.flex}>
                 <View style={styles.convoTop}>
                   <Text numberOfLines={1} style={styles.rowTitle}>{title}</Text>
                   <Text style={styles.convoTime}>{relative(item.lastMessage?.createdAt || item.updatedAt)}</Text>
@@ -533,8 +927,26 @@ export function ChatScreen({
                     </View>
                   )}
                 </View>
-              </View>
-            </Pressable>
+                </View>
+              </Pressable>
+              <Pressable
+                accessibilityLabel={archiveMode ? "Unarchive chat" : "Archive chat"}
+                onPress={() => Alert.alert(
+                  archiveMode ? "Unarchive chat?" : "Archive chat?",
+                  archiveMode ? "This chat will return to your inbox." : "You can find this chat in Archived chats.",
+                  [
+                    { text: "Cancel", style: "cancel" },
+                    {
+                      text: archiveMode ? "Unarchive" : "Archive",
+                      onPress: () => { void toggleArchive(item); },
+                    },
+                  ],
+                )}
+                style={styles.archiveAction}
+              >
+                <Ionicons name={archiveMode ? "archive" : "archive-outline"} size={17} color={c.muted} />
+              </Pressable>
+            </View>
           );
         }}
         ListEmptyComponent={
@@ -583,6 +995,29 @@ const styles = StyleSheet.create({
   userRow: { flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: c.surface, borderRadius: 13, borderWidth: 1, borderColor: c.line, padding: 10, marginBottom: 6 },
   convoList: { paddingHorizontal: 16, paddingBottom: 18 },
   convoRow: { flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: c.surface, borderRadius: 17, borderWidth: 1, borderColor: c.line, padding: 12, marginBottom: 9 },
+  convoBody: { flex: 1, flexDirection: "row", alignItems: "center", gap: 12 },
+  archiveAction: { width: 34, height: 38, alignItems: "center", justifyContent: "center" },
+  modalBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,.6)", justifyContent: "flex-end" },
+  membersSheet: { backgroundColor: c.bg, borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingHorizontal: 18, paddingTop: 18, paddingBottom: 26, maxHeight: "88%" },
+  membersHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 12 },
+  membersTitle: { color: c.ink, fontSize: 20, fontWeight: "800" },
+  addMembersButton: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 10 },
+  addMembersText: { color: c.mint, fontSize: 13, fontWeight: "700" },
+  memberRow: { flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: c.surface, borderRadius: 14, borderWidth: 1, borderColor: c.line, padding: 9, marginBottom: 7 },
+  memberIdentity: { flex: 1, flexDirection: "row", alignItems: "center", gap: 10 },
+  memberAction: { width: 34, height: 38, alignItems: "center", justifyContent: "center" },
+  callActions: { flexDirection: "row", alignItems: "center", gap: 6 },
+  callButton: { width: 36, height: 36, borderRadius: 12, backgroundColor: c.surface, borderWidth: 1, borderColor: c.line, alignItems: "center", justifyContent: "center" },
+  callSheet: { margin: 22, borderRadius: 24, padding: 22, alignItems: "center", backgroundColor: c.bg, borderWidth: 1, borderColor: c.line },
+  callIcon: { width: 58, height: 58, borderRadius: 29, backgroundColor: "rgba(71,221,176,.12)", alignItems: "center", justifyContent: "center", marginBottom: 12 },
+  callTitle: { color: c.ink, fontSize: 21, fontWeight: "800" },
+  callStatus: { color: c.mint, fontSize: 13, fontWeight: "700", marginTop: 6 },
+  callParticipants: { color: c.ink, fontSize: 13, textAlign: "center", marginTop: 12 },
+  callNotice: { color: c.muted, fontSize: 11, textAlign: "center", lineHeight: 17, marginTop: 12 },
+  callControls: { flexDirection: "row", gap: 10, marginTop: 20 },
+  declineCallButton: { minWidth: 105, height: 43, borderRadius: 22, backgroundColor: "#d74852", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, paddingHorizontal: 12 },
+  acceptCallButton: { minWidth: 105, height: 43, borderRadius: 22, backgroundColor: "#259b72", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, paddingHorizontal: 12 },
+  callControlText: { color: "#fff", fontSize: 12, fontWeight: "700" },
   convoTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
   rowTitle: { color: c.ink, fontSize: 14, fontWeight: "700", flexShrink: 1 },
   rowSub: { color: c.muted, fontSize: 12, marginTop: 3, flex: 1 },
