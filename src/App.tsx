@@ -913,7 +913,12 @@ export default function App() {
             onViewProfile={openUserProfile}
           />
         ) : screen === "profile" ? (
-          <ScrollView style={styles.profileScroll} contentContainerStyle={styles.screenContent} showsVerticalScrollIndicator={false}>
+          <ScrollView
+            style={styles.profileScroll}
+            contentContainerStyle={styles.screenContent}
+            showsVerticalScrollIndicator
+            keyboardShouldPersistTaps="handled"
+          >
             <Text style={styles.eyebrow}>YOUR CORNER</Text>
             <View style={styles.profileCard}>
               <Avatar user={{ name: user.name, username: user.username, image: user.image }} size={76} ring />
@@ -1917,7 +1922,7 @@ const styles = StyleSheet.create({
   navCreate: { width: 39, height: 36, borderRadius: 13, backgroundColor: c.orange, marginTop: -14, shadowColor: c.orange, shadowOpacity: 0.28, shadowRadius: 11, elevation: 6 },
   navLabel: { color: "#747c8d", fontSize: 9, fontWeight: "600" },
   navLabelActive: { color: c.orange },
-  screenContent: { flex: 1, padding: 21, paddingTop: 27 },
+  screenContent: { flexGrow: 1, padding: 21, paddingTop: 27, paddingBottom: 110 },
   profileScroll: { flex: 1 },
   screenTitle: { color: c.ink, fontSize: 27, lineHeight: 34, fontWeight: "800", letterSpacing: -0.6, marginBottom: 18 },
   composer: { padding: 16, backgroundColor: c.surface, borderRadius: 21, borderColor: c.line, borderWidth: 1 },

@@ -17,6 +17,7 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { api, ChatMessage, ConversationSummary, parseChatText, resolveMediaUrl, SearchUser, User } from "../api";
+import { CallRoom, CallView } from "./CallRoom";
 import { c } from "../theme";
 
 function relative(date: string) {
@@ -37,18 +38,6 @@ function ChatAvatar({ user, size = 44 }: { user?: { name?: string | null; userna
     </View>
   );
 }
-
-type CallView = {
-  id: string;
-  type: "VOICE" | "VIDEO";
-  status: "RINGING" | "ACTIVE" | "ENDED";
-  initiatorId: string;
-  participants: Array<{
-    userId: string;
-    status: "RINGING" | "ACCEPTED" | "DECLINED" | "LEFT";
-    user: SearchUser;
-  }>;
-};
 
 export function ChatScreen({
   token,
@@ -99,6 +88,7 @@ export function ChatScreen({
   const [callSheetVisible, setCallSheetVisible] = useState(false);
   const [callBusy, setCallBusy] = useState(false);
   const listRef = useRef<FlatList<ChatMessage>>(null);
+  const lastShownCallId = useRef<string | null>(null);
   const activeConversationId = useRef<string | null>(null);
   const lastMessageId = useRef<string | undefined>(undefined);
 
@@ -336,7 +326,13 @@ export function ChatScreen({
     try {
       const data = await api<{ call: CallView | null }>(`/api/conversations/${conversationId}/calls`, token);
       setCallView(data.call);
-      setCallSheetVisible(Boolean(data.call));
+      if (data.call && lastShownCallId.current !== data.call.id) {
+        lastShownCallId.current = data.call.id;
+        setCallSheetVisible(true);
+      } else if (!data.call) {
+        lastShownCallId.current = null;
+        setCallSheetVisible(false);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not check call status");
     }
@@ -346,6 +342,7 @@ export function ChatScreen({
     if (!active) {
       setCallView(null);
       setCallSheetVisible(false);
+      lastShownCallId.current = null;
       return;
     }
     void refreshCall(active.id);
@@ -354,7 +351,7 @@ export function ChatScreen({
   }, [active?.id, refreshCall]);
 
   const startCall = async (type: "VOICE" | "VIDEO") => {
-    if (!active || callBusy) return;
+    if (!active || active.type !== "DIRECT" || callBusy) return;
     setCallBusy(true);
     setError("");
     try {
@@ -363,25 +360,10 @@ export function ChatScreen({
         body: JSON.stringify({ type }),
       });
       setCallView(result.call);
+      lastShownCallId.current = result.call.id;
       setCallSheetVisible(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not start call");
-    } finally {
-      setCallBusy(false);
-    }
-  };
-
-  const respondToCall = async (action: "accept" | "decline" | "end") => {
-    if (!callView || callBusy) return;
-    setCallBusy(true);
-    try {
-      await api(`/api/calls/${callView.id}`, token, {
-        method: "PATCH",
-        body: JSON.stringify({ action }),
-      });
-      await refreshCall(active!.id);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not update call");
     } finally {
       setCallBusy(false);
     }
@@ -519,61 +501,23 @@ export function ChatScreen({
             <Text style={styles.threadSub}>{active.type === "GROUP" ? "View members" : peer?.username ? `@${peer.username}` : "Direct message"}</Text>
           </Pressable>
           <View style={styles.callActions}>
-            <Pressable accessibilityLabel="Start voice call" disabled={callBusy} onPress={() => void startCall("VOICE")} style={styles.callButton}>
+            <Pressable accessibilityLabel="Start voice call" disabled={active.type !== "DIRECT" || callBusy} onPress={() => void startCall("VOICE")} style={[styles.callButton, active.type !== "DIRECT" && styles.disabledCallButton]}>
               <Ionicons name="call-outline" size={18} color={c.ink} />
             </Pressable>
-            <Pressable accessibilityLabel="Start video call" disabled={callBusy} onPress={() => void startCall("VIDEO")} style={styles.callButton}>
+            <Pressable accessibilityLabel="Start video call" disabled={active.type !== "DIRECT" || callBusy} onPress={() => void startCall("VIDEO")} style={[styles.callButton, active.type !== "DIRECT" && styles.disabledCallButton]}>
               <Ionicons name="videocam-outline" size={19} color={c.ink} />
             </Pressable>
           </View>
         </View>
-        <Modal
-          visible={callSheetVisible && Boolean(callView)}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setCallSheetVisible(false)}
-        >
-          <View style={styles.modalBackdrop}>
-            <View style={styles.callSheet}>
-              <View style={styles.callIcon}>
-                <Ionicons name={callView?.type === "VIDEO" ? "videocam" : "call"} size={25} color={c.mint} />
-              </View>
-              <Text style={styles.callTitle}>{callView?.type === "VIDEO" ? "Video call" : "Voice call"}</Text>
-              <Text style={styles.callStatus}>
-                {callView?.status === "ACTIVE"
-                  ? "Connected · signaling only"
-                  : callView?.initiatorId === user.id ? "Calling…" : "Incoming call"}
-              </Text>
-              <Text style={styles.callParticipants}>
-                {callView?.participants
-                  .filter((participant) => participant.status === "ACCEPTED")
-                  .map((participant) => participant.user?.name || participant.user?.username || "Member")
-                  .join(", ")}
-              </Text>
-              <Text style={styles.callNotice}>Call controls and secure signaling are ready. Live audio/video requires a WebRTC media connection.</Text>
-              <View style={styles.callControls}>
-                {callView?.status === "RINGING" && callView.initiatorId !== user.id && (
-                  <>
-                    <Pressable disabled={callBusy} onPress={() => void respondToCall("decline")} style={styles.declineCallButton}>
-                      <Ionicons name="close" size={19} color="#fff" />
-                      <Text style={styles.callControlText}>Decline</Text>
-                    </Pressable>
-                    <Pressable disabled={callBusy} onPress={() => void respondToCall("accept")} style={styles.acceptCallButton}>
-                      <Ionicons name="call" size={17} color="#fff" />
-                      <Text style={styles.callControlText}>Accept</Text>
-                    </Pressable>
-                  </>
-                )}
-                {(callView?.status === "ACTIVE" || callView?.initiatorId === user.id) && (
-                  <Pressable disabled={callBusy} onPress={() => void respondToCall("end")} style={styles.declineCallButton}>
-                    <Ionicons name="call" size={17} color="#fff" />
-                    <Text style={styles.callControlText}>End call</Text>
-                  </Pressable>
-                )}
-              </View>
-            </View>
-          </View>
-        </Modal>
+        {callSheetVisible && callView && (
+          <CallRoom
+            call={callView}
+            token={token}
+            userId={user.id}
+            peerName={active.type === "DIRECT" ? peer?.name || peer?.username || "Postrr member" : "Postrr member"}
+            onClose={() => setCallSheetVisible(false)}
+          />
+        )}
         <Modal
           visible={memberSheetVisible}
           transparent
@@ -1007,17 +951,8 @@ const styles = StyleSheet.create({
   memberIdentity: { flex: 1, flexDirection: "row", alignItems: "center", gap: 10 },
   memberAction: { width: 34, height: 38, alignItems: "center", justifyContent: "center" },
   callActions: { flexDirection: "row", alignItems: "center", gap: 6 },
-  callButton: { width: 36, height: 36, borderRadius: 12, backgroundColor: c.surface, borderWidth: 1, borderColor: c.line, alignItems: "center", justifyContent: "center" },
-  callSheet: { margin: 22, borderRadius: 24, padding: 22, alignItems: "center", backgroundColor: c.bg, borderWidth: 1, borderColor: c.line },
-  callIcon: { width: 58, height: 58, borderRadius: 29, backgroundColor: "rgba(71,221,176,.12)", alignItems: "center", justifyContent: "center", marginBottom: 12 },
-  callTitle: { color: c.ink, fontSize: 21, fontWeight: "800" },
-  callStatus: { color: c.mint, fontSize: 13, fontWeight: "700", marginTop: 6 },
-  callParticipants: { color: c.ink, fontSize: 13, textAlign: "center", marginTop: 12 },
-  callNotice: { color: c.muted, fontSize: 11, textAlign: "center", lineHeight: 17, marginTop: 12 },
-  callControls: { flexDirection: "row", gap: 10, marginTop: 20 },
-  declineCallButton: { minWidth: 105, height: 43, borderRadius: 22, backgroundColor: "#d74852", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, paddingHorizontal: 12 },
-  acceptCallButton: { minWidth: 105, height: 43, borderRadius: 22, backgroundColor: "#259b72", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, paddingHorizontal: 12 },
-  callControlText: { color: "#fff", fontSize: 12, fontWeight: "700" },
+  callButton: { width: 38, height: 38, borderRadius: 13, backgroundColor: "rgba(71,221,176,.13)", borderWidth: 1, borderColor: "rgba(71,221,176,.28)", alignItems: "center", justifyContent: "center" },
+  disabledCallButton: { opacity: 0.35 },
   convoTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
   rowTitle: { color: c.ink, fontSize: 14, fontWeight: "700", flexShrink: 1 },
   rowSub: { color: c.muted, fontSize: 12, marginTop: 3, flex: 1 },

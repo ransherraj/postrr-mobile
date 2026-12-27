@@ -23,7 +23,10 @@
     "android": {
       "package": "com.postrr.app",
       "permissions": [
-        "android.permission.POST_NOTIFICATIONS"
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.CAMERA"
       ],
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
@@ -41,6 +44,13 @@
         {
           "photosPermission": "Allow Postrr to access your photos and videos for posts, reels, and stories.",
           "cameraPermission": "Allow Postrr to use your camera for photos and stories."
+        }
+      ],
+      [
+        "@config-plugins/react-native-webrtc",
+        {
+          "cameraPermission": "Allow Postrr to use your camera during video calls.",
+          "microphonePermission": "Allow Postrr to use your microphone during calls."
         }
       ]
     ]

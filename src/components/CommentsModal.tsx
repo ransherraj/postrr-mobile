@@ -12,6 +12,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { api, CommentItem, resolveMediaUrl } from "../api";
 import { c } from "../theme";
@@ -37,6 +38,7 @@ export function CommentsModal({
   onClose: () => void;
   onCommentAdded: (postId: string) => void;
 }) {
+  const insets = useSafeAreaInsets();
   const [items, setItems] = useState<CommentItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [body, setBody] = useState("");
@@ -112,9 +114,13 @@ export function CommentsModal({
 
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
-      <KeyboardAvoidingView style={styles.overlay} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+      <KeyboardAvoidingView
+        style={styles.overlay}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        keyboardVerticalOffset={0}
+      >
         <Pressable style={styles.backdrop} onPress={onClose} />
-        <View style={styles.sheet}>
+        <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom + 8, 16) }]}>
           <View style={styles.handle} />
           <View style={styles.header}>
             <Text style={styles.title}>Comments</Text>
@@ -129,10 +135,13 @@ export function CommentsModal({
             </View>
           ) : (
             <FlatList
+              style={styles.commentList}
               data={items}
               keyExtractor={(item) => item.id}
               renderItem={({ item }) => renderComment(item)}
               contentContainerStyle={styles.list}
+              keyboardShouldPersistTaps="always"
+              keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
               ListEmptyComponent={<Text style={styles.empty}>No comments yet. Start the conversation.</Text>}
             />
           )}
@@ -144,6 +153,9 @@ export function CommentsModal({
               placeholderTextColor="#737b8a"
               style={styles.input}
               maxLength={2000}
+              returnKeyType="send"
+              onSubmitEditing={() => { void send(); }}
+              editable={!sending}
             />
             <Pressable onPress={() => void send()} disabled={!body.trim() || sending} style={[styles.sendBtn, (!body.trim() || sending) && { opacity: 0.45 }]}>
               {sending ? <ActivityIndicator color="#fff" size="small" /> : <Ionicons name="arrow-up" size={18} color="#fff" />}
@@ -164,9 +176,9 @@ const styles = StyleSheet.create({
     borderTopRightRadius: 24,
     borderWidth: 1,
     borderColor: c.line,
-    maxHeight: "78%",
-    minHeight: 320,
-    paddingBottom: Platform.OS === "ios" ? 22 : 12,
+    height: "78%",
+    maxHeight: "85%",
+    minHeight: 260,
   },
   handle: { width: 38, height: 4, borderRadius: 2, backgroundColor: "rgba(255,255,255,0.2)", alignSelf: "center", marginTop: 10 },
   header: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 18, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: c.line },
@@ -174,6 +186,7 @@ const styles = StyleSheet.create({
   closeBtn: { padding: 4 },
   center: { flex: 1, alignItems: "center", justifyContent: "center", paddingVertical: 40 },
   list: { padding: 16, gap: 12 },
+  commentList: { flex: 1 },
   empty: { color: c.muted, fontSize: 12, textAlign: "center", paddingVertical: 32 },
   errorText: { color: "#ff9388", fontSize: 11, paddingHorizontal: 18, paddingTop: 8 },
   commentWrap: { gap: 8 },
@@ -187,6 +200,6 @@ const styles = StyleSheet.create({
   time: { color: c.muted, fontSize: 10 },
   commentBody: { color: "#e8e7e5", fontSize: 13, lineHeight: 18 },
   inputRow: { flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 14, paddingTop: 10, borderTopWidth: 1, borderTopColor: c.line },
-  input: { flex: 1, backgroundColor: c.surface2, borderRadius: 20, borderWidth: 1, borderColor: c.line, color: c.ink, paddingHorizontal: 14, paddingVertical: 10, fontSize: 13 },
-  sendBtn: { width: 38, height: 38, borderRadius: 19, backgroundColor: c.orange, alignItems: "center", justifyContent: "center" },
+  input: { flex: 1, minHeight: 42, backgroundColor: "#202331", borderRadius: 21, borderWidth: 1, borderColor: "rgba(71,221,176,.32)", color: c.ink, paddingHorizontal: 15, paddingVertical: 10, fontSize: 14 },
+  sendBtn: { width: 42, height: 42, borderRadius: 21, backgroundColor: c.orange, alignItems: "center", justifyContent: "center", shadowColor: c.orange, shadowOpacity: 0.22, shadowRadius: 7, elevation: 3 },
 });
